@@ -2,7 +2,7 @@
 #![deny(deprecated)]
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, BytesN, Env,
 };
 
 mod request_client {
@@ -55,7 +55,7 @@ pub struct AdminTransferred {
 #[contractevent(topics = ["delivery", "upgraded"], data_format = "vec")]
 pub struct ContractUpgraded {
     pub admin: Address,
-    pub new_wasm_hash: Bytes,
+    pub new_wasm_hash: BytesN<32>,
 }
 
 #[contractevent(topics = ["comply"], data_format = "vec")]
@@ -134,6 +134,9 @@ pub enum Error {
     AlreadyAttested = 705,
     NotAttested = 706,
     InvalidStatus = 707,
+    ContractPaused = 708,
+    ComplianceHashTooLong = 709,
+    RequestNotDeliverable = 710,
 }
 
 /// Temperature band a delivery must stay within, in hundredths of a degree
@@ -169,6 +172,7 @@ pub enum DataKey {
     Admin,
     PendingAdmin,
     RequestContract,
+    Paused,
     DeliveryCounter,
     TemperatureThresholds,
     ProofRequirements,
@@ -210,6 +214,7 @@ impl DeliveryContract {
         env.storage()
             .instance()
             .set(&DataKey::ProofRequirements, &proof_requirements);
+        env.storage().instance().set(&DataKey::Paused, &false);
         env.storage()
             .instance()
             .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
@@ -243,18 +248,198 @@ impl DeliveryContract {
         env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
-    /// Begin a two-step admin transfer. The current admin nominates
-    /// `new_admin`, who must then call `accept_admin` to complete the transfer.
-    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+    pub fn get_request_contract(env: Env) -> Result<Address, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::RequestContract)
+            .ok_or(Error::NotInitialized)
+    }
+
+    pub fn get_delivery_counter(env: Env) -> Result<u64, Error> {
+        if !Self::is_initialized(env.clone()) {
+            return Err(Error::NotInitialized);
+        }
+        Ok(env
+            .storage()
+            .instance()
+            .get(&DataKey::DeliveryCounter)
+            .unwrap_or(0))
+    }
+
+    pub fn get_temperature_thresholds(env: Env) -> Result<TemperatureThresholds, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::TemperatureThresholds)
+            .ok_or(Error::NotInitialized)
+    }
+
+    pub fn get_proof_requirements(env: Env) -> Result<ProofRequirements, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::ProofRequirements)
+            .ok_or(Error::NotInitialized)
+    }
+
+    pub fn get_compliance_attestation(env: Env, delivery_id: u64) -> Result<(Bytes, bool), Error> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ComplianceAttestation(delivery_id))
+            .ok_or(Error::DeliveryNotFound)
+    }
+
+    fn require_admin(env: &Env, admin: &Address) -> Result<Address, Error> {
         admin.require_auth();
         let stored: Address = env
             .storage()
             .instance()
             .get(&DataKey::Admin)
             .ok_or(Error::NotInitialized)?;
-        if admin != stored {
+        if admin != &stored {
             return Err(Error::Unauthorized);
         }
+        Ok(stored)
+    }
+
+    fn require_not_paused(env: &Env) -> Result<(), Error> {
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Err(Error::ContractPaused);
+        }
+        Ok(())
+    }
+
+    pub fn set_request_contract(
+        env: Env,
+        admin: Address,
+        request_contract: Address,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::RequestContract, &request_contract);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
+    }
+
+    pub fn set_temperature_thresholds(
+        env: Env,
+        admin: Address,
+        thresholds: TemperatureThresholds,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        if thresholds.min_celsius_x100 > thresholds.max_celsius_x100
+            || thresholds.min_celsius_x100 < MIN_ALLOWED_TEMPERATURE_C_X100
+            || thresholds.max_celsius_x100 > MAX_ALLOWED_TEMPERATURE_C_X100
+        {
+            return Err(Error::InvalidInput);
+        }
+
+        let previous: TemperatureThresholds = env
+            .storage()
+            .instance()
+            .get(&DataKey::TemperatureThresholds)
+            .ok_or(Error::NotInitialized)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::TemperatureThresholds, &thresholds);
+
+        TemperatureThresholdsUpdated {
+            admin,
+            min_celsius_x100: thresholds.min_celsius_x100,
+            max_celsius_x100: thresholds.max_celsius_x100,
+            previous_min_celsius_x100: previous.min_celsius_x100,
+            previous_max_celsius_x100: previous.max_celsius_x100,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn set_proof_requirements(
+        env: Env,
+        admin: Address,
+        requirements: ProofRequirements,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
+        let previous: ProofRequirements = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProofRequirements)
+            .ok_or(Error::NotInitialized)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::ProofRequirements, &requirements);
+
+        ProofRequirementsUpdated {
+            admin,
+            requires_photo_proof: requirements.requires_photo_proof,
+            requires_recipient_signature: requirements.requires_recipient_signature,
+            requires_temperature_log: requirements.requires_temperature_log,
+            prev_requires_photo_proof: previous.requires_photo_proof,
+            prev_requires_recipient_sig: previous.requires_recipient_signature,
+            prev_requires_temperature_log: previous.requires_temperature_log,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
+    }
+
+    pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
+    }
+
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    pub fn upgrade(
+        env: Env,
+        admin: Address,
+        new_wasm_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        Self::require_admin(&env, &admin)?;
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        ContractUpgraded {
+            admin,
+            new_wasm_hash,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Begin a two-step admin transfer. The current admin nominates
+    /// `new_admin`, who must then call `accept_admin` to complete the transfer.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        let stored = Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
         if new_admin == stored {
             return Err(Error::InvalidInput);
         }
@@ -278,6 +463,7 @@ impl DeliveryContract {
     /// Complete a pending admin transfer. Must be called by the proposed admin.
     pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
         new_admin.require_auth();
+        Self::require_not_paused(&env)?;
         let pending: Address = env
             .storage()
             .instance()
@@ -315,24 +501,15 @@ impl DeliveryContract {
     /// (use `amend_compliance_attestation` to correct it).
     pub fn record_compliance_attestation(
         env: Env,
+        admin: Address,
         delivery_id: u64,
         compliance_hash: Bytes,
         is_compliant: bool,
     ) -> Result<(), Error> {
-        if !Self::is_initialized(env.clone()) {
-            return Err(Error::NotInitialized);
-        }
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
         if compliance_hash.len() > MAX_COMPLIANCE_HASH_LEN {
-            return Err(Error::InvalidInput);
-        }
-
-        let counter: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::DeliveryCounter)
-            .unwrap_or(0);
-        if delivery_id == 0 || delivery_id > counter {
-            return Err(Error::DeliveryNotFound);
+            return Err(Error::ComplianceHashTooLong);
         }
 
         let request_contract: Address = env
@@ -340,11 +517,20 @@ impl DeliveryContract {
             .instance()
             .get(&DataKey::RequestContract)
             .ok_or(Error::NotInitialized)?;
-        let status = RequestContractClient::new(&env, &request_contract)
+        let request_client = RequestContractClient::new(&env, &request_contract);
+        let counter = request_client.get_request_counter();
+        if delivery_id == 0 || delivery_id > counter {
+            return Err(Error::DeliveryNotFound);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::DeliveryCounter, &counter);
+
+        let status = request_client
             .get_request(&delivery_id);
         match status {
             RequestStatus::InProgress | RequestStatus::Fulfilled => {}
-            _ => return Err(Error::InvalidStatus),
+            _ => return Err(Error::RequestNotDeliverable),
         }
 
         let key = DataKey::ComplianceAttestation(delivery_id);
@@ -352,10 +538,7 @@ impl DeliveryContract {
             return Err(Error::AlreadyAttested);
         }
 
-        let attestation = ComplianceAttestation {
-            compliance_hash: compliance_hash.clone(),
-            is_compliant,
-        };
+        let attestation = (compliance_hash.clone(), is_compliant);
         env.storage().persistent().set(&key, &attestation);
         env.storage()
             .persistent()
@@ -380,30 +563,20 @@ impl DeliveryContract {
         compliance_hash: Bytes,
         is_compliant: bool,
     ) -> Result<(), Error> {
-        admin.require_auth();
-        let stored: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::Admin)
-            .ok_or(Error::NotInitialized)?;
-        if admin != stored {
-            return Err(Error::Unauthorized);
-        }
+        Self::require_admin(&env, &admin)?;
+        Self::require_not_paused(&env)?;
         if compliance_hash.len() > MAX_COMPLIANCE_HASH_LEN {
             return Err(Error::InvalidInput);
         }
 
         let key = DataKey::ComplianceAttestation(delivery_id);
-        let previous: ComplianceAttestation = env
+        let previous: (Bytes, bool) = env
             .storage()
             .persistent()
             .get(&key)
             .ok_or(Error::NotAttested)?;
 
-        let attestation = ComplianceAttestation {
-            compliance_hash: compliance_hash.clone(),
-            is_compliant,
-        };
+        let attestation = (compliance_hash.clone(), is_compliant);
         env.storage().persistent().set(&key, &attestation);
         env.storage()
             .persistent()
@@ -412,8 +585,8 @@ impl DeliveryContract {
         ComplianceAmended {
             admin,
             delivery_id,
-            previous_compliance_hash: previous.compliance_hash,
-            previous_is_compliant: previous.is_compliant,
+            previous_compliance_hash: previous.0,
+            previous_is_compliant: previous.1,
             compliance_hash,
             is_compliant,
         }
