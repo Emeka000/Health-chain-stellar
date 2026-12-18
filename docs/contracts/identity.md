@@ -15,6 +15,10 @@ Integrators must respect these dependencies when designing client workflows:
 4. **Delivery Proofs**: A delivery proof is recorded once per request; corrections require `correct_delivery_proof`. Proofs link riders and recipients to organizations.
 5. **Badges**: Awards and revocations are independent of ratings but reflect organizational performance.
 
+## Authority Model
+
+The **primary admin** is the single address stored in `DataKey::Admin`. It is distinct from the grantable `Role::Admin`, which may be assigned to multiple addresses for routine administration. `Role::Admin` holders can perform day-to-day admin operations, but only the primary admin can upgrade the contract, propose a primary-admin transfer, or pause/unpause it. A transfer takes effect only after the proposed address calls `accept_admin`; the new primary admin receives `Role::Admin` and the previous primary admin loses that role.
+
 ---
 
 ## Public Interface
@@ -25,14 +29,14 @@ Integrators must respect these dependencies when designing client workflows:
 |---|---|---|---|
 | `initialize` | `env, admin: Address` | `Result<(), Error>` | Signed by `admin` |
 | `version` | `env` | `u32` | Public |
-| `pause` | `env, admin` | `Result<(), Error>` | Signed by Admin |
-| `unpause` | `env, admin` | `Result<(), Error>` | Signed by Admin |
+| `pause` | `env, admin` | `Result<(), Error>` | Signed by primary admin |
+| `unpause` | `env, admin` | `Result<(), Error>` | Signed by primary admin |
 | `is_paused` | `env` | `bool` | Public |
 | `get_admin` | `env` | `Result<Address, Error>` | Public |
-| `propose_admin` | `env, admin, new_admin: Address` | `Result<(), Error>` | Signed by current Admin |
+| `propose_admin` | `env, admin, new_admin: Address` | `Result<(), Error>` | Signed by current primary admin |
 | `accept_admin` | `env, new_admin: Address` | `Result<(), Error>` | Signed by proposed admin |
 | `get_pending_admin` | `env` | `Option<Address>` | Public |
-| `upgrade` | `env, admin, new_wasm_hash: BytesN<32>` | `Result<(), Error>` | Signed by Admin |
+| `upgrade` | `env, admin, new_wasm_hash: BytesN<32>` | `Result<(), Error>` | Signed by primary admin |
 | `is_initialized` | `env` | `bool` | Public |
 
 ### Organization Management
@@ -107,7 +111,7 @@ Integrators must respect these dependencies when designing client workflows:
 
 | Key | Storage Tier | TTL (ledgers) | Description |
 |---|---|---|---|
-| `DataKey::Admin` | Instance | Instance lifetime | Admin address |
+| `DataKey::Admin` | Instance | Instance lifetime | Primary admin address |
 | `DataKey::Paused` | Instance | Instance lifetime | Pause flag |
 | `DataKey::RequestsContract` | Instance | Instance lifetime | Address of requests contract (for delivery verification) |
 | `DataKey::Org(Address)` | Persistent | Bumped on access | Organization record |

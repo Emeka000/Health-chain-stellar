@@ -2270,6 +2270,17 @@ fn test_upgrade_by_non_admin_rejected() {
 }
 
 #[test]
+fn test_upgrade_by_secondary_admin_rejected() {
+    let (env, client, admin) = setup_identity();
+    let secondary_admin = Address::generate(&env);
+    client.grant_role_with_expiry(&admin, &secondary_admin, &Role::Admin, &None);
+    let new_wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+
+    let result = client.try_upgrade(&secondary_admin, &new_wasm_hash);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+}
+
+#[test]
 fn test_upgrade_before_initialize_rejected() {
     let env = Env::default();
     env.mock_all_auths();
@@ -2310,6 +2321,35 @@ fn test_propose_admin_by_non_admin_rejected() {
     let result = client.try_propose_admin(&attacker, &new_admin);
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
     assert_eq!(client.get_pending_admin(), None);
+}
+
+#[test]
+fn test_propose_admin_by_secondary_admin_rejected() {
+    let (env, client, admin) = setup_identity();
+    let secondary_admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    client.grant_role_with_expiry(&admin, &secondary_admin, &Role::Admin, &None);
+
+    let result = client.try_propose_admin(&secondary_admin, &new_admin);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert_eq!(client.get_pending_admin(), None);
+}
+
+#[test]
+fn test_secondary_admin_cannot_pause_or_unpause() {
+    let (env, client, admin) = setup_identity();
+    let secondary_admin = Address::generate(&env);
+    client.grant_role_with_expiry(&admin, &secondary_admin, &Role::Admin, &None);
+
+    assert_eq!(client.try_pause(&secondary_admin), Err(Ok(Error::Unauthorized)));
+    assert!(!client.is_paused());
+
+    client.pause(&admin);
+    assert_eq!(
+        client.try_unpause(&secondary_admin),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(client.is_paused());
 }
 
 #[test]
