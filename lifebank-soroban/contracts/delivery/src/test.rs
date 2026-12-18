@@ -10,6 +10,14 @@ impl MockRequestContract {
     pub fn get_request_counter(_env: Env) -> u64 {
         100
     }
+
+    pub fn get_request(_env: Env, request_id: u64) -> RequestStatus {
+        if request_id == 55 {
+            RequestStatus::Rejected
+        } else {
+            RequestStatus::InProgress
+        }
+    }
 }
 use soroban_sdk::{
     testutils::{Address as _, Events as _},
@@ -91,6 +99,53 @@ fn test_initialize_cannot_run_twice() {
 
     let result = client.try_initialize(&admin, &request_contract);
     assert_eq!(result, Err(Ok(Error::AlreadyInitialized)));
+}
+
+#[test]
+fn test_set_request_contract_admin_only() {
+    let (env, client, _contract_id, admin, _request_contract) = create_initialized_contract();
+    let new_request_contract = Address::generate(&env);
+
+    client.set_request_contract(&admin, &new_request_contract);
+    assert_eq!(client.get_request_contract(), new_request_contract);
+
+    let attacker = Address::generate(&env);
+    let result = client.try_set_request_contract(&attacker, &Address::generate(&env));
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+}
+
+#[test]
+fn test_pause_unpause_and_mutation_guard() {
+    let (env, client, _contract_id, admin, _request_contract) = create_initialized_contract();
+
+    client.pause(&admin);
+    assert!(client.is_paused());
+
+    let hash = Bytes::from_slice(&env, b"hash");
+    let result = client.try_record_compliance_attestation(&admin, &42u64, &hash, &true);
+    assert_eq!(result, Err(Ok(Error::ContractPaused)));
+
+    let attacker = Address::generate(&env);
+    assert_eq!(
+        client.try_pause(&attacker),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    client.unpause(&admin);
+    assert!(!client.is_paused());
+}
+
+#[test]
+fn test_upgrade_admin_only_and_emits_event() {
+    let (env, client, _contract_id, admin, _request_contract) = create_initialized_contract();
+    let new_wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+
+    client.upgrade(&admin, &new_wasm_hash);
+
+    let attacker = Address::generate(&env);
+    let result = client.try_upgrade(&attacker, &new_wasm_hash);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert!(!env.events().all().is_empty());
 }
 
 #[test]
@@ -231,9 +286,9 @@ mod compliance_attestation_hardening {
         let (env, client, _cid, admin, _req) = create_initialized_contract();
         let hash = Bytes::from_slice(&env, b"hash");
 
-        // The mock request contract reports no in-flight/delivered request, so
-        // attestation must fail rather than blindly trusting the counter.
-        let result = client.try_record_compliance_attestation(&admin, &42u64, &hash, &true);
+        // The mock request contract reports a rejected request, so attestation
+        // must fail rather than blindly trusting the counter.
+        let result = client.try_record_compliance_attestation(&admin, &55u64, &hash, &true);
         assert_eq!(result, Err(Ok(Error::RequestNotDeliverable)));
     }
 
