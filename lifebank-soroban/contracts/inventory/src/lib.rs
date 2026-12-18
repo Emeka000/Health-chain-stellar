@@ -443,7 +443,7 @@ impl InventoryContract {
         // are always consistent with the stored values.
         let current_time = env.ledger().timestamp();
         let expiration_timestamp =
-            current_time + (storage::BLOOD_SHELF_LIFE_DAYS * storage::SECONDS_PER_DAY);
+            current_time + (storage::shelf_life_days(component) * storage::SECONDS_PER_DAY);
 
         let blood_unit = BloodUnit {
             id: blood_unit_id,
