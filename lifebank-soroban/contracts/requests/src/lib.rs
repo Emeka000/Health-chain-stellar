@@ -59,6 +59,33 @@ mod inventory_client {
 
 use inventory_client::{InventoryContractClient, InventoryReservation};
 
+/// Minimal client for the identity contract's permission scopes (#1988).
+mod identity_client {
+    use soroban_sdk::{contractclient, contracttype, Address, Env};
+
+    /// Mirrors `identity_contract::PermissionScope`. Unit variants are
+    /// encoded by name, so this list must stay identical to identity's.
+    #[contracttype]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[allow(dead_code)]
+    pub enum PermissionScope {
+        InventoryWrite,
+        DispatchOverride,
+        RequestApprove,
+        DisputeResolve,
+        VerificationAdmin,
+        SettlementRelease,
+    }
+
+    #[contractclient(name = "IdentityContractClient")]
+    #[allow(dead_code)]
+    pub trait IdentityContractInterface {
+        fn has_scope(env: Env, address: Address, scope: PermissionScope) -> bool;
+    }
+}
+
+use identity_client::{IdentityContractClient, PermissionScope};
+
 const CONTRACT_VERSION: u32 = 1;
 
 /// Inventory's `ContractError::ReservationNotFound` discriminant.
@@ -122,6 +149,27 @@ impl RequestContract {
             return Err(ContractError::Unauthorized);
         }
         Ok(())
+    }
+
+    /// Fail unless the identity contract configured via
+    /// `set_identity_contract` reports that `caller` holds `scope`. The grant
+    /// is read live on every call, so `revoke_scope` takes effect on the next
+    /// transaction. No identity contract configured means no scope is honored.
+    fn require_scope(
+        env: &Env,
+        caller: &Address,
+        scope: PermissionScope,
+    ) -> Result<(), ContractError> {
+        let identity = storage::get_identity_contract(env).ok_or(ContractError::Unauthorized)?;
+        let granted = IdentityContractClient::new(env, &identity)
+            .try_has_scope(caller, &scope)
+            .map_err(|_| ContractError::IdentityCallFailed)?
+            .map_err(|_| ContractError::IdentityCallFailed)?;
+        if granted {
+            Ok(())
+        } else {
+            Err(ContractError::Unauthorized)
+        }
     }
 
     fn ensure_non_empty_reason(reason: &String) -> Result<(), ContractError> {
@@ -657,8 +705,15 @@ impl RequestContract {
         Ok(())
     }
 
-    /// Update the status of a blood request. Admin only.
+    /// Update the status of a blood request.
     /// Records the caller as the actor in the emitted event.
+    ///
+    /// Who may call it:
+    /// * the admin: any valid transition;
+    /// * the rider assigned to the request: `Approved → InProgress` (pickup);
+    /// * an address holding the `RequestApprove` scope in the identity
+    ///   contract configured via `set_identity_contract`:
+    ///   `Pending → Approved` only (see docs/authority-model.md).
     pub fn update_request_status(
         env: Env,
         caller: Address,
@@ -675,17 +730,29 @@ impl RequestContract {
         let is_authorized_rider = storage::is_rider_authorized(&env, &caller);
 
         // Authorized riders may only drive the Approved → InProgress transition (pickup);
-        // all other transitions remain admin-only.
-        if !(is_admin || (new_status == RequestStatus::InProgress && is_authorized_rider)) {
+        // RequestApprove scope holders may only approve (checked below, once
+        // the request is loaded); all other transitions remain admin-only.
+        let is_rider_pickup = new_status == RequestStatus::InProgress && is_authorized_rider;
+        let is_scoped_approval = new_status == RequestStatus::Approved;
+        if !(is_admin || is_rider_pickup || is_scoped_approval) {
             return Err(ContractError::Unauthorized);
         }
 
         let mut request =
             storage::get_request(&env, request_id).ok_or(ContractError::RequestNotFound)?;
 
-        // A rider may only pick up a request the admin assigned to it.
-        if !is_admin && storage::get_request_rider(&env, request_id) != Some(caller.clone()) {
-            return Err(ContractError::Unauthorized);
+        if !is_admin {
+            if is_scoped_approval {
+                // Only Pending → Approved. The InProgress → Approved
+                // failed-delivery retry stays with the admin.
+                if request.status != RequestStatus::Pending {
+                    return Err(ContractError::Unauthorized);
+                }
+                Self::require_scope(&env, &caller, PermissionScope::RequestApprove)?;
+            } else if storage::get_request_rider(&env, request_id) != Some(caller.clone()) {
+                // A rider may only pick up a request the admin assigned to it.
+                return Err(ContractError::Unauthorized);
+            }
         }
 
         Self::apply_status_transition(&env, &mut request, &caller, new_status, reason)
@@ -739,7 +806,7 @@ impl RequestContract {
                 Self::ensure_non_empty_reason(&reason)?;
                 failed_rider = storage::get_request_rider(&env, request_id);
                 released_reservation =
-                    Self::compromise_reservation_if_present(&env, &mut request, &reason)?;
+                    Self::compromise_reservation_if_present(env, request, &reason)?;
                 storage::clear_request_rider(&env, request_id);
             }
             RequestStatus::Rejected => {
@@ -818,6 +885,26 @@ impl RequestContract {
     pub fn get_coordinator_contract(env: Env) -> Result<Option<Address>, ContractError> {
         storage::require_initialized(&env)?;
         Ok(storage::get_coordinator_contract(&env))
+    }
+
+    /// Configure the identity contract whose `PermissionScope` grants this
+    /// contract honors (currently `RequestApprove`, see
+    /// `update_request_status`). Admin only; may be called again to rotate.
+    /// Until it is set, scope grants confer nothing here.
+    pub fn set_identity_contract(
+        env: Env,
+        identity_contract: Address,
+    ) -> Result<(), ContractError> {
+        storage::require_initialized(&env)?;
+        storage::get_admin(&env).require_auth();
+        storage::set_identity_contract(&env, &identity_contract);
+        events::emit_identity_contract_set(&env, &identity_contract);
+        Ok(())
+    }
+
+    pub fn get_identity_contract(env: Env) -> Result<Option<Address>, ContractError> {
+        storage::require_initialized(&env)?;
+        Ok(storage::get_identity_contract(&env))
     }
 
     /// Move a request through its lifecycle on behalf of the trusted
@@ -1318,3 +1405,6 @@ mod test_lifecycle_fixes;
 
 #[cfg(test)]
 mod test_delivery_failure;
+
+#[cfg(test)]
+mod test_scope_enforcement;

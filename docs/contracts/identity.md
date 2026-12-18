@@ -52,7 +52,8 @@ Integrators must respect these dependencies when designing client workflows:
 | `get_org_counter` | `env` | `Result<u32, Error>` | Public |
 | `get_organizations_by_type` | `env, org_type: OrgType, start_index: u32, limit: u32` | `Vec<Organization>` | Public |
 | `get_verified_organizations` | `env, org_type: OrgType, start_index: u32, limit: u32` | `VerifiedOrgPage` | Public |
-| `get_top_rated_organizations` | `env, org_type: OrgType, limit: u32` | `Vec<Organization>` | Public (capped at 50) |
+| `get_top_rated_organizations` | `env, org_type: OrgType, limit: u32` | `Vec<Organization>` | Public (capped at 50). Reads a bounded top-rated board, not the whole registry |
+| `rebuild_top_rated` | `env, admin: Address, org_type: OrgType, start: u32` | `Result<Option<u32>, Error>` | Signed by Admin. Recomputes up to 50 orgs of the board per call; repeat with the returned index until `None` |
 
 ### Roles & Role Expiry
 
@@ -74,6 +75,8 @@ Integrators must respect these dependencies when designing client workflows:
 | `revoke_scope` | `env, admin: Address, address: Address, scope: PermissionScope` | `Result<(), Error>` | Signed by Admin |
 | `has_scope` | `env, address: Address, scope: PermissionScope` | `bool` | Public |
 | `get_scopes` | `env, address: Address` | `Vec<PermissionScope>` | Public |
+
+A scope only has an effect in a contract that checks it. Today only `RequestApprove` is enforced (by the requests contract, for `Pending → Approved`); the other scopes grant nothing. See `lifebank-soroban/docs/authority-model.md` (Permission Scopes).
 
 ### Organization Ratings
 
@@ -114,6 +117,7 @@ Integrators must respect these dependencies when designing client workflows:
 | `DataKey::License(String)` | Persistent | Bumped on access | License number → org_id mapping (uniqueness check) |
 | `DataKey::Docs(Address)` | Persistent | Bumped on access | Document hashes for org |
 | `DataKey::OrgTypeList(OrgType)` | Persistent | Bumped on access | Paginated list of orgs by type |
+| `DataKey::TopRated(OrgType)` | Persistent | Bumped on write | `Vec<TopRatedEntry>`: up to 50 verified orgs, rating descending. Updated by `rate_organization`, (un)verification and `rebuild_top_rated` |
 | `DataKey::OrgCounter` | Instance | Instance lifetime | Counter for pagination |
 | `DataKey::AddressRoles(Address)` | Persistent | Bumped on access | `Vec<RoleGrant>` with role, grant time, optional expiry |
 | `DataKey::Scopes(Address)` | Persistent | Bumped on access | `Vec<PermissionScope>` for address |
