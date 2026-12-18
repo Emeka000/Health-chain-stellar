@@ -119,7 +119,10 @@ pub fn update_request_status(
 ) -> Result<(), ContractError>
 ```
 
-Admin-only, except that the rider assigned via `assign_rider` may drive `Approved → InProgress` (pickup).
+Admin-only, except that:
+
+- the rider assigned via `assign_rider` may drive `Approved → InProgress` (pickup);
+- an address holding the `RequestApprove` scope in the identity contract configured via `set_identity_contract` may drive `Pending → Approved`, and nothing else. The scope is read with `identity.has_scope` on every call, so revocation is immediate. See [authority-model.md](../authority-model.md#permission-scopes).
 
 - `Approved`: from `Pending`, or from `InProgress` when a delivery failed and will be retried (#1805). The retry path requires a non-empty reason, keeps the reservation (the units stay held for this request), and clears the rider assignment, so `assign_rider` must be called again before the next pickup.
 - `InProgress`: from `Approved` (pickup by the assigned rider, or admin).
@@ -131,6 +134,19 @@ Admin-only, except that the rider assigned via `assign_rider` may drive `Approve
 Records a history entry and emits `request_status_updated`. Both failed-delivery transitions additionally emit `delivery_failed` with `(request_id, actor, rider, new_status, reservation_compromised, timestamp)`.
 
 Records a history entry and emits `request_status_updated` event.
+
+---
+
+### set_identity_contract / get_identity_contract
+
+```rust
+pub fn set_identity_contract(env: Env, identity_contract: Address) -> Result<(), ContractError>
+pub fn get_identity_contract(env: Env) -> Result<Option<Address>, ContractError>
+```
+
+`set_identity_contract` (admin only, may be called again to rotate) configures
+the identity contract whose `PermissionScope` grants this contract honors.
+Emits `identity_contract_set`. Until it is set, scope grants confer nothing.
 
 ---
 
@@ -383,6 +399,7 @@ pub struct RequestHistoryEntry {
 | `DataKey::HospitalRequestCount(Address)` | Persistent | `u32` | Number of requests the hospital has ever created |
 | `DataKey::HospitalRequestAt(Address, u32)` | Persistent | `u64` | Request ID at a position in the hospital's append-only history |
 | `DataKey::CoordinatorContract` | Instance | `Address` | Coordinator trusted to call `update_status_by_contract` |
+| `DataKey::IdentityContract` | Instance | `Address` | Identity contract consulted for `PermissionScope` grants |
 
 ## Error codes
 
@@ -401,3 +418,4 @@ pub struct RequestHistoryEntry {
 | `InventoryReleaseFailed` (323) | Inventory refused to release the request's reservation (e.g. inventory paused); the transition was not applied |
 | `RequestNotExpired` (324) | `expire_request` called before `required_by_timestamp` passed |
 | `CoordinatorContractNotSet` (325) | `update_status_by_contract` called before `set_coordinator_contract` |
+| `IdentityCallFailed` (326) | The configured identity contract could not be called to check a permission scope; the transition was not applied |
