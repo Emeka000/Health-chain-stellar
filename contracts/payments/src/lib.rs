@@ -7,6 +7,10 @@ pub const MIN_DISPUTE_TIMEOUT: u64 = 60 * 60;
 /// Maximum allowed dispute timeout: 30 days (in seconds).
 pub const MAX_DISPUTE_TIMEOUT: u64 = 30 * 24 * 60 * 60;
 
+/// Maximum number of disputes processed in a single `process_expired_disputes` call.
+/// Bounds the work per invocation so it cannot exceed instruction limits.
+pub const MAX_EXPIRED_DISPUTES_BATCH: u64 = 50;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -77,17 +81,29 @@ impl PaymentsContract {
         id
     }
 
+    /// Processes disputes that have passed the configured timeout.
+    ///
+    /// Permissionless: the outcome is fully determined by on-chain state, so
+    /// any account may call this to release escrow once the timeout elapses.
+    /// At most `MAX_EXPIRED_DISPUTES_BATCH` disputes are processed per call to
+    /// stay within instruction limits; callers may invoke repeatedly to drain
+    /// a larger backlog. Disputes that have not yet expired are left untouched.
     pub fn process_expired_disputes(env: Env) -> Vec<u64> {
         let data = Self::load_data(&env);
         let now = env.ledger().timestamp();
         let mut expired = Vec::new(&env);
+        let mut processed: u64 = 0;
 
         for id in 0..data.next_dispute_id {
+            if processed >= MAX_EXPIRED_DISPUTES_BATCH {
+                break;
+            }
             if let Some(mut dispute) = env.storage().persistent().get::<u64, Dispute>(&id) {
                 if !dispute.resolved && now >= dispute.opened_at + data.dispute_timeout {
                     dispute.resolved = true;
                     env.storage().persistent().set(&id, &dispute);
                     expired.push_back(id);
+                    processed += 1;
                 }
             }
         }
@@ -166,5 +182,53 @@ mod tests {
             PaymentsContract::set_dispute_timeout(env.clone(), admin, MAX_DISPUTE_TIMEOUT),
             Ok(())
         );
+    }
+
+    #[test]
+    fn process_expired_disputes_is_permissionless() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let opener = Address::generate(&env);
+
+        let id = PaymentsContract::open_dispute(env.clone(), opener);
+        env.ledger().set_timestamp(MIN_DISPUTE_TIMEOUT + 1);
+
+        // No admin auth is required to process expired disputes.
+        let processed = PaymentsContract::process_expired_disputes(env.clone());
+        assert_eq!(processed.len(), 1);
+        assert_eq!(processed.get(0), Some(id));
+    }
+
+    #[test]
+    fn process_expired_disputes_skips_unexpired() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let opener = Address::generate(&env);
+
+        let _id = PaymentsContract::open_dispute(env.clone(), opener);
+        // Still within the timeout window.
+        env.ledger().set_timestamp(MIN_DISPUTE_TIMEOUT - 1);
+
+        let processed = PaymentsContract::process_expired_disputes(env.clone());
+        assert_eq!(processed.len(), 0);
+    }
+
+    #[test]
+    fn process_expired_disputes_bounds_batch_size() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let opener = Address::generate(&env);
+
+        let total = MAX_EXPIRED_DISPUTES_BATCH + 5;
+        for _ in 0..total {
+            PaymentsContract::open_dispute(env.clone(), opener.clone());
+        }
+        env.ledger().set_timestamp(MIN_DISPUTE_TIMEOUT + 1);
+
+        let first = PaymentsContract::process_expired_disputes(env.clone());
+        assert_eq!(first.len(), MAX_EXPIRED_DISPUTES_BATCH);
+
+        let second = PaymentsContract::process_expired_disputes(env.clone());
+        assert_eq!(second.len(), 5);
     }
 }
