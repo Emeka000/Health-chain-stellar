@@ -127,7 +127,7 @@ pub trait CoordinatorContractInterface {
 /// Trusted inventory interface for temperature-triggered compromise updates.
 #[contractclient(name = "InventoryContractClient")]
 pub trait InventoryContractInterface {
-    fn mark_temperature_compromised(
+    fn mark_compromised_by_temperature(
         env: Env,
         temperature_contract: Address,
         unit_id: u64,
@@ -615,7 +615,7 @@ impl TemperatureContract {
             {
                 let inventory = InventoryContractClient::new(&env, &inventory_address);
                 inventory
-                    .try_mark_temperature_compromised(&env.current_contract_address(), &unit_id)
+                    .try_mark_compromised_by_temperature(&env.current_contract_address(), &unit_id)
                     .map_err(|_| ContractError::InventoryCallFailed)?
                     .map_err(|_| ContractError::InventoryCallFailed)?;
                 storage::set_persistent(&env, &DataKey::InventoryNotified(unit_id), &true);
@@ -1152,7 +1152,7 @@ mod tests {
             );
         }
 
-        pub fn mark_temperature_compromised(
+        pub fn mark_compromised_by_temperature(
             env: Env,
             temperature_contract: Address,
             unit_id: u64,

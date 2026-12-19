@@ -15,6 +15,23 @@ pub fn match_request(
 
 Matches a single request against available inventory. Returns the units allocated to the request.
 
+#### Single blood bank per result
+
+Every `MatchResult` draws all of its units from **one** blood bank, because the coordinator's `allocate_units` reserves through a single bank and rejects a set that spans banks with `MixedBloodBanks`. A result can therefore be passed to `allocate_units` as-is.
+
+The bank is chosen by simulating the usual fill (exact blood type first, then compatible types, oldest expiry first within each) for every bank, then preferring, in order:
+
+1. the bank that matches the most volume (one that fills the whole request beats any that cannot);
+2. the bank that uses the least compatible (non-exact) volume, preserving stock such as O-negative;
+3. the bank whose selected units expire soonest (FIFO across banks);
+4. the bank seen first in the candidate ranking.
+
+If no single bank can fill the request, the best bank's units are returned with `partial_fulfillment = true`. Units from other banks are never added to make up the shortfall.
+
+#### Inventory failures
+
+A failed call to the inventory contract (wrong or missing contract, missing or renamed entrypoint, trap, undecodable result) returns `InventoryUnavailable`; it is never reported as an empty match. The only inventory error that is skipped is `NotFound` (121) for an individual unit listed in the index, which means the unit no longer exists.
+
 ### `match_multiple_requests`
 
 ```rust
@@ -47,11 +64,14 @@ Units allocated to an earlier request in the same batch are excluded from consid
 
 Invalid or non-`Pending` requests are skipped rather than aborting the whole batch. A skipped request does not produce a `MatchResult`, and matching continues for the remaining requests. This keeps a single bad request ID from failing an otherwise valid batch.
 
+`InventoryUnavailable` is not skipped: it aborts the whole batch, since it affects every request and skipping would hide the outage.
+
 ## Errors
 
 | Error | Condition |
 | --- | --- |
-| `BatchTooLarge` | `request_ids.len() > MAX_BATCH_SIZE` in `match_multiple_requests`. |
+| `BatchTooLarge` (631) | `request_ids.len() > MAX_BATCH_SIZE` in `match_multiple_requests`. |
+| `InventoryUnavailable` (622) | A call to the configured inventory contract failed. Returned by both entrypoints. |
 | Other `MatchingError` variants | Propagated from single-request matching as appropriate. |
 
 ## Example

@@ -21,8 +21,37 @@ mod pure_matching {
         Env::default()
     }
 
+    /// Bank shared by `make_unit` / `make_unit_with_status`, so tests that
+    /// combine several units model one bank's stock (selection never spans
+    /// banks, #1991).
+    fn default_bank(env: &Env) -> soroban_sdk::Address {
+        soroban_sdk::Address::from_str(
+            env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        )
+    }
+
+    /// `RedCells` unit, the component `select_units` matches.
     fn make_unit(
         env: &Env,
+        id: u64,
+        blood_type: BloodType,
+        quantity_ml: u32,
+        expiration_timestamp: u64,
+    ) -> BloodUnit {
+        make_unit_at(
+            env,
+            &default_bank(env),
+            id,
+            blood_type,
+            quantity_ml,
+            expiration_timestamp,
+        )
+    }
+
+    fn make_unit_at(
+        env: &Env,
+        bank: &soroban_sdk::Address,
         id: u64,
         blood_type: BloodType,
         quantity_ml: u32,
@@ -31,9 +60,9 @@ mod pure_matching {
         BloodUnit {
             id,
             blood_type,
-            component: BloodComponent::WholeBlood,
+            component: BloodComponent::RedCells,
             quantity_ml,
-            bank_id: soroban_sdk::Address::generate(env),
+            bank_id: bank.clone(),
             donor_id: None,
             donation_timestamp: 0,
             expiration_timestamp,
@@ -53,9 +82,9 @@ mod pure_matching {
         BloodUnit {
             id,
             blood_type,
-            component: BloodComponent::WholeBlood,
+            component: BloodComponent::RedCells,
             quantity_ml,
-            bank_id: soroban_sdk::Address::generate(env),
+            bank_id: default_bank(env),
             donor_id: None,
             donation_timestamp: 0,
             expiration_timestamp,
@@ -600,6 +629,238 @@ mod pure_matching {
 
         assert_eq!(result.len(), 1);
         assert_eq!(result.get(0).unwrap().unit_id, 1); // oldest first
+    }
+
+    // ── Single-bank selection (#1991) ────────────────────────────────────────
+
+    fn banks_of(result: &soroban_sdk::Vec<crate::types::MatchedUnit>) -> u32 {
+        let mut banks: soroban_sdk::Vec<soroban_sdk::Address> = soroban_sdk::Vec::new(result.env());
+        for i in 0..result.len() {
+            let bank = result.get(i).unwrap().bank_id;
+            if !banks.contains(&bank) {
+                banks.push_back(bank);
+            }
+        }
+        banks.len()
+    }
+
+    fn total_ml(result: &soroban_sdk::Vec<crate::types::MatchedUnit>) -> u32 {
+        (0..result.len())
+            .map(|i| result.get(i).unwrap().quantity_ml)
+            .sum()
+    }
+
+    #[test]
+    fn selection_never_mixes_banks_when_one_bank_can_fill() {
+        let env = env();
+        let bank_a = soroban_sdk::Address::generate(&env);
+        let bank_b = soroban_sdk::Address::generate(&env);
+        let mut candidates = soroban_sdk::Vec::new(&env);
+        // Bank A holds the oldest unit, so a cross-bank FIFO fill would take
+        // it first and then top up from bank B: a MixedBloodBanks set.
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_a,
+            1,
+            BloodType::APositive,
+            450,
+            1000,
+        ));
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_b,
+            2,
+            BloodType::APositive,
+            450,
+            2000,
+        ));
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_b,
+            3,
+            BloodType::APositive,
+            450,
+            3000,
+        ));
+
+        let result = select_units(
+            &env,
+            candidates,
+            BloodType::APositive,
+            Urgency::Critical,
+            900,
+            None,
+            0,
+        );
+
+        assert_eq!(banks_of(&result), 1);
+        assert_eq!(result.get(0).unwrap().bank_id, bank_b);
+        assert_eq!(result.len(), 2);
+        assert_eq!(total_ml(&result), 900);
+        // FIFO still applies within the chosen bank.
+        assert_eq!(result.get(0).unwrap().unit_id, 2);
+        assert_eq!(result.get(1).unwrap().unit_id, 3);
+    }
+
+    #[test]
+    fn selection_prefers_bank_that_uses_less_compatible_stock() {
+        let env = env();
+        let bank_a = soroban_sdk::Address::generate(&env);
+        let bank_b = soroban_sdk::Address::generate(&env);
+        let mut candidates = soroban_sdk::Vec::new(&env);
+        // Bank A can fill only by spending an O- unit; bank B has enough A+.
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_a,
+            1,
+            BloodType::APositive,
+            450,
+            1000,
+        ));
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_a,
+            2,
+            BloodType::ONegative,
+            450,
+            1500,
+        ));
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_b,
+            3,
+            BloodType::APositive,
+            450,
+            5000,
+        ));
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_b,
+            4,
+            BloodType::APositive,
+            450,
+            6000,
+        ));
+
+        let result = select_units(
+            &env,
+            candidates,
+            BloodType::APositive,
+            Urgency::Routine,
+            900,
+            None,
+            0,
+        );
+
+        assert_eq!(banks_of(&result), 1);
+        assert_eq!(result.get(0).unwrap().bank_id, bank_b);
+        assert_eq!(total_ml(&result), 900);
+        for i in 0..result.len() {
+            assert_eq!(result.get(i).unwrap().match_kind, MatchKind::Exact);
+        }
+    }
+
+    #[test]
+    fn selection_breaks_bank_ties_by_earliest_expiry() {
+        let env = env();
+        let bank_a = soroban_sdk::Address::generate(&env);
+        let bank_b = soroban_sdk::Address::generate(&env);
+        let mut candidates = soroban_sdk::Vec::new(&env);
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_a,
+            1,
+            BloodType::BPositive,
+            450,
+            5000,
+        ));
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_b,
+            2,
+            BloodType::BPositive,
+            450,
+            1000,
+        ));
+
+        let result = select_units(
+            &env,
+            candidates,
+            BloodType::BPositive,
+            Urgency::Routine,
+            450,
+            None,
+            0,
+        );
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result.get(0).unwrap().unit_id, 2);
+    }
+
+    #[test]
+    fn selection_returns_best_single_bank_partial_when_no_bank_can_fill() {
+        let env = env();
+        let bank_a = soroban_sdk::Address::generate(&env);
+        let bank_b = soroban_sdk::Address::generate(&env);
+        let mut candidates = soroban_sdk::Vec::new(&env);
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_a,
+            1,
+            BloodType::OPositive,
+            300,
+            1000,
+        ));
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_b,
+            2,
+            BloodType::OPositive,
+            200,
+            2000,
+        ));
+        candidates.push_back(make_unit_at(
+            &env,
+            &bank_b,
+            3,
+            BloodType::OPositive,
+            200,
+            3000,
+        ));
+
+        // 700 ml is more than either bank holds; combined they would reach it.
+        let result = select_units(
+            &env,
+            candidates,
+            BloodType::OPositive,
+            Urgency::Urgent,
+            700,
+            None,
+            0,
+        );
+
+        assert_eq!(banks_of(&result), 1);
+        assert_eq!(result.get(0).unwrap().bank_id, bank_b);
+        assert_eq!(total_ml(&result), 400);
+    }
+
+    #[test]
+    fn selection_with_zero_needed_returns_empty() {
+        let env = env();
+        let mut candidates = soroban_sdk::Vec::new(&env);
+        candidates.push_back(make_unit(&env, 1, BloodType::OPositive, 450, 1000));
+
+        let result = select_units(
+            &env,
+            candidates,
+            BloodType::OPositive,
+            Urgency::Urgent,
+            0,
+            None,
+            0,
+        );
+
+        assert_eq!(result.len(), 0);
     }
 
     // ── Multi-request urgency ordering ───────────────────────────────────────
@@ -1265,5 +1526,386 @@ mod overdue_requests {
         let results = h.matching.match_multiple_requests(&ids);
         assert_eq!(results.len(), 1);
         assert_eq!(results.get(0).unwrap().request_id, current);
+    }
+}
+
+/// #1991: every set `match_request` / `match_multiple_requests` returns must
+/// be usable by the coordinator's `allocate_units` as-is. Runs against the
+/// real inventory and requests contracts with stock spread over two banks.
+#[cfg(test)]
+mod single_bank_allocation {
+    use crate::{
+        is_compatible_for_component, BloodStatus, InventoryContractClient as MirrorInventory,
+        MatchResult, MatchingContract, MatchingContractClient, RequestStatus,
+        RequestsContractClient as MirrorRequests,
+    };
+    use request_contract::{
+        BloodComponent, BloodType, RequestContract, RequestContractClient, Urgency,
+    };
+    use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, Address, Env, Vec};
+
+    struct Harness<'a> {
+        env: Env,
+        inventory_id: Address,
+        requests_id: Address,
+        requests: RequestContractClient<'a>,
+        matching: MatchingContractClient<'a>,
+        hospital: Address,
+        bank_a: Address,
+        bank_b: Address,
+    }
+
+    /// Bank A registers one A+ unit first (oldest, so cross-bank FIFO would
+    /// take it); bank B registers two A+ units later.
+    fn setup<'a>() -> Harness<'a> {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_000);
+
+        let inventory_id = env.register(inventory_contract::InventoryContract, ());
+        let inventory = inventory_contract::InventoryContractClient::new(&env, &inventory_id);
+        let inventory_admin = Address::generate(&env);
+        inventory.initialize(&inventory_admin);
+        let bank_a = Address::generate(&env);
+        let bank_b = Address::generate(&env);
+        inventory.authorize_bank(&inventory_admin, &bank_a, &true);
+        inventory.authorize_bank(&inventory_admin, &bank_b, &true);
+
+        let register = |bank: &Address, serial: &str| {
+            inventory.register_blood(
+                bank,
+                &soroban_sdk::String::from_str(&env, serial),
+                &inventory_contract::BloodType::APositive,
+                &450u32,
+                &None,
+            );
+        };
+        register(&bank_a, "SN-A-1");
+        env.ledger().set_timestamp(2_000);
+        register(&bank_b, "SN-B-1");
+        register(&bank_b, "SN-B-2");
+
+        let requests_id = env.register(RequestContract, ());
+        let requests = RequestContractClient::new(&env, &requests_id);
+        requests.initialize(&Address::generate(&env), &inventory_id);
+        let hospital = Address::generate(&env);
+        requests.authorize_hospital(&hospital);
+
+        let matching_id = env.register(MatchingContract, ());
+        let matching = MatchingContractClient::new(&env, &matching_id);
+        matching.initialize(&Address::generate(&env), &inventory_id, &requests_id);
+
+        Harness {
+            env,
+            inventory_id,
+            requests_id,
+            requests,
+            matching,
+            hospital,
+            bank_a,
+            bank_b,
+        }
+    }
+
+    fn create(h: &Harness<'_>, quantity_ml: u32, urgency: Urgency) -> u64 {
+        h.requests.create_request(
+            &h.hospital,
+            &BloodType::APositive,
+            &BloodComponent::WholeBlood,
+            &quantity_ml,
+            &urgency,
+            &(h.env.ledger().timestamp() + 3_600),
+        )
+    }
+
+    /// The unit checks `CoordinatorContract::allocate_units` applies before
+    /// reserving (coordinator/src/lib.rs, "Validate every unit before
+    /// reserving anything"): a non-empty set of distinct units, each
+    /// Available, of the request's component and ABO/Rh compatible, all from
+    /// ONE bank (`MixedBloodBanks`), covering the outstanding volume
+    /// (`InsufficientQuantity`). Units and the request are re-read from the
+    /// live contracts, as the coordinator does.
+    ///
+    /// The coordinator itself cannot be linked here yet: its crate does not
+    /// compile (#1944) and its BloodRequest mirror cannot decode a live
+    /// request (#1952), so `allocate_units` never reaches these checks.
+    fn assert_allocatable(h: &Harness<'_>, result: &MatchResult) {
+        let inventory = MirrorInventory::new(&h.env, &h.inventory_id);
+        let request = MirrorRequests::new(&h.env, &h.requests_id).get_request(&result.request_id);
+        assert_eq!(request.status, RequestStatus::Pending);
+
+        let units = &result.matched_units;
+        assert!(units.len() > 0, "allocate_units rejects NoUnitsSpecified");
+
+        let mut seen: Vec<u64> = Vec::new(&h.env);
+        let mut bank: Option<Address> = None;
+        let mut total_ml: u32 = 0;
+        for i in 0..units.len() {
+            let uid = units.get(i).unwrap().unit_id;
+            assert!(!seen.contains(uid), "duplicate unit {}", uid);
+            seen.push_back(uid);
+
+            let unit = inventory.get_blood_unit(&uid);
+            assert_eq!(unit.status, BloodStatus::Available);
+            assert_eq!(unit.component, request.component);
+            assert!(is_compatible_for_component(
+                unit.blood_type,
+                request.blood_type,
+                request.component
+            ));
+            match &bank {
+                None => bank = Some(unit.bank_id.clone()),
+                Some(b) => assert_eq!(*b, unit.bank_id, "allocate_units rejects MixedBloodBanks"),
+            }
+            total_ml += unit.quantity_ml;
+        }
+
+        let outstanding = request
+            .quantity_ml
+            .saturating_sub(request.fulfilled_quantity_ml);
+        assert!(
+            total_ml >= outstanding,
+            "allocate_units rejects InsufficientQuantity"
+        );
+    }
+
+    #[test]
+    fn match_request_returns_a_set_allocate_units_accepts() {
+        let h = setup();
+        let request_id = create(&h, 900, Urgency::Critical);
+
+        let result = h.matching.match_request(&request_id);
+
+        assert_eq!(result.total_matched_ml, 900);
+        assert!(!result.partial_fulfillment);
+        assert_eq!(result.matched_units.get(0).unwrap().bank_id, h.bank_b);
+        assert_allocatable(&h, &result);
+    }
+
+    #[test]
+    fn match_request_single_unit_prefers_oldest_bank() {
+        let h = setup();
+        let request_id = create(&h, 450, Urgency::Routine);
+
+        let result = h.matching.match_request(&request_id);
+
+        assert_eq!(result.matched_units.len(), 1);
+        assert_eq!(result.matched_units.get(0).unwrap().bank_id, h.bank_a);
+        assert_allocatable(&h, &result);
+    }
+
+    #[test]
+    fn match_multiple_requests_returns_only_allocatable_sets() {
+        let h = setup();
+        let small = create(&h, 450, Urgency::Critical);
+        let large = create(&h, 900, Urgency::Urgent);
+
+        let mut ids: Vec<u64> = Vec::new(&h.env);
+        ids.push_back(large);
+        ids.push_back(small);
+        let results = h.matching.match_multiple_requests(&ids);
+
+        // Critical first: 450 ml from bank A's oldest unit, which leaves bank
+        // B's two units to fill the 900 ml request from a single bank.
+        assert_eq!(results.len(), 2);
+        for i in 0..results.len() {
+            let result = results.get(i).unwrap();
+            assert!(!result.partial_fulfillment);
+            assert_allocatable(&h, &result);
+        }
+        assert_eq!(results.get(0).unwrap().request_id, small);
+        assert_eq!(
+            results
+                .get(0)
+                .unwrap()
+                .matched_units
+                .get(0)
+                .unwrap()
+                .bank_id,
+            h.bank_a
+        );
+        assert_eq!(
+            results
+                .get(1)
+                .unwrap()
+                .matched_units
+                .get(0)
+                .unwrap()
+                .bank_id,
+            h.bank_b
+        );
+    }
+
+    #[test]
+    fn no_single_bank_can_fill_returns_partial_from_one_bank() {
+        let h = setup();
+        // 1350 ml needs all three units, which span both banks.
+        let request_id = create(&h, 1_350, Urgency::Critical);
+
+        let result = h.matching.match_request(&request_id);
+
+        assert!(result.partial_fulfillment);
+        assert_eq!(result.total_matched_ml, 900);
+        assert_eq!(result.remaining_ml, 450);
+        for i in 0..result.matched_units.len() {
+            assert_eq!(result.matched_units.get(i).unwrap().bank_id, h.bank_b);
+        }
+    }
+}
+
+/// #1994: inventory failures must surface as `InventoryUnavailable`, never as
+/// an empty match. Only an inventory `NotFound` for one unit is skipped.
+#[cfg(test)]
+mod inventory_failures {
+    use crate::{
+        BloodComponent as MComponent, BloodStatus as MStatus, BloodType as MType,
+        BloodUnit as MUnit, MatchingContract, MatchingContractClient, MatchingError,
+    };
+    use request_contract::{
+        BloodComponent, BloodType, RequestContract, RequestContractClient, Urgency,
+    };
+    use soroban_sdk::{
+        contract, contracterror, contractimpl, symbol_short, testutils::Address as _, Address, Env,
+        Map, Vec,
+    };
+
+    /// A contract that exposes none of the inventory entrypoints matching
+    /// calls, as after a rename or when the wrong address is configured.
+    #[contract]
+    pub struct NotAnInventory;
+
+    #[contractimpl]
+    impl NotAnInventory {
+        pub fn ping() -> u32 {
+            1
+        }
+    }
+
+    #[contracterror]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+    #[repr(u32)]
+    pub enum MockInventoryError {
+        Broken = 1,
+        /// Same code as `inventory_contract::ContractError::NotFound`.
+        NotFound = 121,
+    }
+
+    /// Inventory whose single index page lists unit 7 (a real A+ unit) and
+    /// unit 8, whose lookup fails with the error stored under `mode`.
+    #[contract]
+    pub struct MockInventory;
+
+    #[contractimpl]
+    impl MockInventory {
+        pub fn set_mode(env: Env, error: MockInventoryError) {
+            env.storage().instance().set(&symbol_short!("mode"), &error);
+        }
+
+        pub fn get_available_type_page_count(_env: Env, _blood_type: MType) -> u32 {
+            0
+        }
+
+        pub fn get_available_units_by_type_page(
+            env: Env,
+            blood_type: MType,
+            _page: u32,
+        ) -> Vec<u64> {
+            if blood_type == MType::APositive {
+                soroban_sdk::vec![&env, 7u64, 8u64]
+            } else {
+                Vec::new(&env)
+            }
+        }
+
+        pub fn get_blood_unit(env: Env, blood_unit_id: u64) -> Result<MUnit, MockInventoryError> {
+            if blood_unit_id != 7 {
+                return Err(env
+                    .storage()
+                    .instance()
+                    .get(&symbol_short!("mode"))
+                    .unwrap_or(MockInventoryError::NotFound));
+            }
+            Ok(MUnit {
+                id: 7,
+                blood_type: MType::APositive,
+                component: MComponent::WholeBlood,
+                quantity_ml: 450,
+                bank_id: env.current_contract_address(),
+                donor_id: None,
+                donation_timestamp: 0,
+                expiration_timestamp: u64::MAX,
+                status: MStatus::Available,
+                metadata: Map::new(&env),
+            })
+        }
+    }
+
+    fn setup<'a>(inventory_id: &Address) -> (Env, MatchingContractClient<'a>, u64) {
+        let env = inventory_id.env().clone();
+        let requests_id = env.register(RequestContract, ());
+        let requests = RequestContractClient::new(&env, &requests_id);
+        requests.initialize(&Address::generate(&env), inventory_id);
+        let hospital = Address::generate(&env);
+        requests.authorize_hospital(&hospital);
+        let request_id = requests.create_request(
+            &hospital,
+            &BloodType::APositive,
+            &BloodComponent::WholeBlood,
+            &450u32,
+            &Urgency::Urgent,
+            &3_600u64,
+        );
+
+        let matching_id = env.register(MatchingContract, ());
+        let matching = MatchingContractClient::new(&env, &matching_id);
+        matching.initialize(&Address::generate(&env), inventory_id, &requests_id);
+        (env, matching, request_id)
+    }
+
+    #[test]
+    fn inventory_without_expected_functions_returns_inventory_unavailable() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let inventory_id = env.register(NotAnInventory, ());
+        let (env, matching, request_id) = setup(&inventory_id);
+
+        assert!(matches!(
+            matching.try_match_request(&request_id),
+            Err(Ok(MatchingError::InventoryUnavailable))
+        ));
+
+        let ids = soroban_sdk::vec![&env, request_id];
+        assert_eq!(
+            matching.try_match_multiple_requests(&ids),
+            Err(Ok(MatchingError::InventoryUnavailable))
+        );
+    }
+
+    #[test]
+    fn unit_lookup_failure_returns_inventory_unavailable() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let inventory_id = env.register(MockInventory, ());
+        MockInventoryClient::new(&env, &inventory_id).set_mode(&MockInventoryError::Broken);
+        let (_env, matching, request_id) = setup(&inventory_id);
+
+        assert!(matches!(
+            matching.try_match_request(&request_id),
+            Err(Ok(MatchingError::InventoryUnavailable))
+        ));
+    }
+
+    #[test]
+    fn unit_not_found_is_skipped_not_an_error() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let inventory_id = env.register(MockInventory, ());
+        MockInventoryClient::new(&env, &inventory_id).set_mode(&MockInventoryError::NotFound);
+        let (_env, matching, request_id) = setup(&inventory_id);
+
+        let result = matching.match_request(&request_id);
+        assert_eq!(result.matched_units.len(), 1);
+        assert_eq!(result.matched_units.get(0).unwrap().unit_id, 7);
+        assert_eq!(result.total_matched_ml, 450);
     }
 }

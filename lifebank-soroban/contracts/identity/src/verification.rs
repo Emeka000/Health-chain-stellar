@@ -116,6 +116,7 @@ impl VerificationTrait for VerificationImpl {
         env.storage()
             .persistent()
             .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        IdentityContract::sync_top_rated(&env, &organization);
 
         // Store verification metadata
         let metadata = VerificationMetadata {
@@ -188,6 +189,7 @@ impl VerificationTrait for VerificationImpl {
         env.storage()
             .persistent()
             .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        IdentityContract::sync_top_rated(&env, &organization);
 
         // Update verification metadata
         let metadata = VerificationMetadata {
@@ -320,6 +322,7 @@ impl VerificationTrait for VerificationImpl {
             env.storage()
                 .persistent()
                 .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            IdentityContract::sync_top_rated(&env, &organization);
 
             let metadata = VerificationMetadata {
                 org_id: org_id.clone(),
@@ -399,6 +402,7 @@ impl VerificationTrait for VerificationImpl {
             env.storage()
                 .persistent()
                 .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            IdentityContract::sync_top_rated(&env, &organization);
 
             let metadata = VerificationMetadata {
                 org_id: org_id.clone(),

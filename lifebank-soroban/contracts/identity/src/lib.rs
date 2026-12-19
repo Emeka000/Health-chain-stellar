@@ -195,6 +195,16 @@ pub struct Organization {
     pub location_hash: BytesN<32>,
 }
 
+/// One entry of an org type's top-rated board (`DataKey::TopRated`).
+/// `rating` mirrors `Organization::rating` and is kept in step by every write
+/// that changes an organization's rating or verification status.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopRatedEntry {
+    pub org_id: Address,
+    pub rating: u32,
+}
+
 /// One page of `get_verified_organizations`. `next_start` is the index to
 /// pass as `start` for the following page, or None once the list is exhausted.
 #[contracttype]
@@ -209,6 +219,13 @@ pub struct VerifiedOrgPage {
 const MAX_VERIFIED_SCAN: u32 = 200;
 /// Maximum number of organizations one `get_verified_organizations` call returns.
 const MAX_VERIFIED_RESULTS: u32 = 50;
+
+/// Size of each org type's top-rated board, and the most results
+/// `get_top_rated_organizations` returns.
+const TOP_RATED_CAP: u32 = 50;
+
+/// Organizations processed per `rebuild_top_rated` call.
+const TOP_RATED_REBUILD_SCAN: u32 = 50;
 
 #[contractevent(topics = ["org_registered"], data_format = "vec")]
 #[derive(Clone, Debug)]
@@ -389,6 +406,8 @@ pub enum DataKey {
     Paused,
     // Address of the requests contract used to verify interactions before rating
     RequestsContract,
+    // Bounded, rating-sorted board of verified orgs per type (Vec<TopRatedEntry>)
+    TopRated(OrgType),
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +418,68 @@ pub enum DataKey {
 pub struct IdentityContract;
 
 impl IdentityContract {
+    /// Put `org` at its place on `board` (rating descending, at most
+    /// TOP_RATED_CAP entries), or take it off if it is not verified. An org
+    /// that ties existing entries goes after them. Returns whether `board`
+    /// changed.
+    fn place_on_board(board: &mut Vec<TopRatedEntry>, org: &Organization) -> bool {
+        let mut changed = false;
+        for i in 0..board.len() {
+            if board.get(i).unwrap().org_id == org.id {
+                board.remove(i);
+                changed = true;
+                break;
+            }
+        }
+        if org.verified {
+            let mut pos = board.len();
+            for j in 0..board.len() {
+                if org.rating > board.get(j).unwrap().rating {
+                    pos = j;
+                    break;
+                }
+            }
+            if pos < TOP_RATED_CAP {
+                board.insert(
+                    pos,
+                    TopRatedEntry {
+                        org_id: org.id.clone(),
+                        rating: org.rating,
+                    },
+                );
+                if board.len() > TOP_RATED_CAP {
+                    board.pop_back();
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn load_top_rated(env: &Env, org_type: &OrgType) -> Vec<TopRatedEntry> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TopRated(org_type.clone()))
+            .unwrap_or(Vec::new(env))
+    }
+
+    fn store_top_rated(env: &Env, org_type: &OrgType, board: &Vec<TopRatedEntry>) {
+        let key = DataKey::TopRated(org_type.clone());
+        env.storage().persistent().set(&key, board);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Bring `org`'s top-rated board entry in line with its stored rating and
+    /// verification status. Called by every write that changes either one.
+    pub(crate) fn sync_top_rated(env: &Env, org: &Organization) {
+        let mut board = Self::load_top_rated(env, &org.org_type);
+        if Self::place_on_board(&mut board, org) {
+            Self::store_top_rated(env, &org.org_type, &board);
+        }
+    }
+
     /// Keep the instance entry (admin, paused flag, org counter, requests
     /// contract) alive. Called from every entrypoint, including reads.
     fn bump_instance_ttl(env: &Env) {
@@ -539,7 +620,7 @@ impl IdentityContract {
     ) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
 
         env.deployer().update_current_contract_wasm(new_wasm_hash.clone());
 
@@ -553,7 +634,7 @@ impl IdentityContract {
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
 
         env.storage()
             .instance()
@@ -616,7 +697,7 @@ impl IdentityContract {
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
         Ok(())
     }
@@ -625,7 +706,7 @@ impl IdentityContract {
     pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &false);
         Ok(())
     }
@@ -1008,6 +1089,19 @@ impl IdentityContract {
         }
     }
 
+    fn require_primary_admin(env: &Env, account: &Address) -> Result<(), Error> {
+        let primary_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::Unauthorized)?;
+        if &primary_admin == account {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+
     /// Return all organizations of the given type (up to max_results)
     pub fn get_organizations_by_type(
         env: Env,
@@ -1086,51 +1180,96 @@ impl IdentityContract {
             .unwrap_or(0)
     }
 
-    /// Return up to `limit` top-rated verified organizations of the given type.
-    /// Enforces a hard cap of 50 results. Walks every verified organization
-    /// page by page and keeps a bounded, rating-sorted buffer of the best
-    /// `take` entries, so the ranking covers the whole registry, not just the
-    /// first registered organizations. Ties keep registration order.
+    /// Return up to `limit` top-rated verified organizations of the given
+    /// type, highest rating first. Enforces a hard cap of 50 results.
+    ///
+    /// Reads the type's top-rated board (one entry, at most TOP_RATED_CAP
+    /// orgs) and then each returned organization, so the cost is bounded by
+    /// `limit`, not by the number of registered organizations (#1986). The
+    /// board is updated whenever a rating is submitted or an organization is
+    /// verified or unverified. Ties are ordered by when each organization
+    /// reached its current rating, earliest first.
+    ///
+    /// The board holds the best TOP_RATED_CAP organizations. If a member's
+    /// rating falls, an org below the cut-off re-enters only on its own next
+    /// rating or verification change; `rebuild_top_rated` recomputes the
+    /// board exactly. Off-chain consumers can rank the full registry from the
+    /// `OrgRated` / verification events.
     pub fn get_top_rated_organizations(
         env: Env,
         org_type: OrgType,
         limit: u32,
     ) -> Vec<Organization> {
         Self::bump_instance_ttl(&env);
-        const CAP: u32 = 50;
-        let take = limit.min(CAP);
+        let take = limit.min(TOP_RATED_CAP);
         let mut results: Vec<Organization> = Vec::new(&env);
         if take == 0 {
             return results;
         }
 
-        let mut start = 0;
-        loop {
-            let page =
-                Self::get_verified_organizations(env.clone(), org_type.clone(), start, CAP);
-            for i in 0..page.items.len() {
-                let org = page.items.get(i).unwrap();
-                // Insert before the first entry with a lower rating
-                let mut pos = results.len();
-                for j in 0..results.len() {
-                    if org.rating > results.get(j).unwrap().rating {
-                        pos = j;
-                        break;
-                    }
-                }
-                if pos < take {
-                    results.insert(pos, org);
-                    if results.len() > take {
-                        results.pop_back();
-                    }
-                }
+        let board = Self::load_top_rated(&env, &org_type);
+        for i in 0..board.len() {
+            if results.len() >= take {
+                break;
             }
-            match page.next_start {
-                Some(next) => start = next,
-                None => break,
+            let entry = board.get(i).unwrap();
+            if let Some(org) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Organization>(&DataKey::Org(entry.org_id))
+            {
+                if org.verified {
+                    results.push_back(org);
+                }
             }
         }
         results
+    }
+
+    /// Admin only: recompute part of `org_type`'s top-rated board from the
+    /// stored organizations. Processes at most TOP_RATED_REBUILD_SCAN entries
+    /// of the type's registration list from `start` and returns the index to
+    /// continue from, or None once the list is done.
+    ///
+    /// Run it from `start = 0` until it returns None after upgrading from a
+    /// version without the board, or to repair the cut-off described on
+    /// `get_top_rated_organizations`. Repeating it is safe.
+    pub fn rebuild_top_rated(
+        env: Env,
+        admin: Address,
+        org_type: OrgType,
+        start: u32,
+    ) -> Result<Option<u32>, Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_role(&env, &admin, Role::Admin)?;
+
+        let list: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OrgTypeList(org_type.clone()))
+            .unwrap_or(Vec::new(&env));
+        let end = start.saturating_add(TOP_RATED_REBUILD_SCAN).min(list.len());
+
+        let mut board = Self::load_top_rated(&env, &org_type);
+        let mut changed = false;
+        let mut i = start;
+        while i < end {
+            if let Some(org) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Organization>(&DataKey::Org(list.get(i).unwrap()))
+            {
+                changed |= Self::place_on_board(&mut board, &org);
+            }
+            i += 1;
+        }
+        if changed {
+            Self::store_top_rated(&env, &org_type, &board);
+        }
+
+        Ok(if end < list.len() { Some(end) } else { None })
     }
 
     /// Verify an organization (admin only)
@@ -1265,6 +1404,7 @@ impl IdentityContract {
         env.storage()
             .persistent()
             .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        Self::sync_top_rated(&env, &organization);
 
         // Mark as rated
         env.storage().persistent().set(&rated_key, &true);

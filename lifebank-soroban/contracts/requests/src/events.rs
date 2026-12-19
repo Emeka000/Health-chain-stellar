@@ -25,6 +25,11 @@ pub struct CoordinatorContractSet {
     pub coordinator_contract: Address,
 }
 
+#[contractevent(topics = ["identity_contract_set"], data_format = "single-value")]
+pub struct IdentityContractSet {
+    pub identity_contract: Address,
+}
+
 #[contractevent(topics = ["request_cancelled"], data_format = "vec")]
 pub struct RequestCancelled {
     pub request_id: u64,
@@ -40,6 +45,18 @@ pub struct RequestExpired {
     pub request_id: u64,
     pub required_by_timestamp: u64,
     pub released_reservation: bool,
+    pub timestamp: u64,
+}
+
+/// Emitted when an `InProgress` request's delivery fails and it is sent back
+/// to `Approved` (retry with a new rider) or `Rejected` (units compromised).
+#[contractevent(topics = ["delivery_failed"], data_format = "vec")]
+pub struct DeliveryFailed {
+    pub request_id: u64,
+    pub actor: Address,
+    pub rider: Option<Address>,
+    pub new_status: RequestStatus,
+    pub reservation_compromised: bool,
     pub timestamp: u64,
 }
 
@@ -133,6 +150,13 @@ pub fn emit_request_created(env: &Env, request: &BloodRequest) {
 pub fn emit_payments_contract_set(env: &Env, payments_contract: &Address) {
     PaymentsContractSet {
         payments_contract: payments_contract.clone(),
+    }
+    .publish(env);
+}
+
+pub fn emit_identity_contract_set(env: &Env, identity_contract: &Address) {
+    IdentityContractSet {
+        identity_contract: identity_contract.clone(),
     }
     .publish(env);
 }
