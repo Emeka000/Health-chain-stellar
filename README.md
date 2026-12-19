@@ -117,3 +117,6 @@ For contract deployment, full environment variable reference, and contributor gu
 
 <!-- handsoff-issue-1956 -->
 - #1956: [lifebank/coordinator] allocate_units reserves before approving, which deadlocks with inventory's is_request_approved check
+
+<!-- handsoff-issue-1957 -->
+- #1957: [lifebank/coordinator] Delivered workflows never expire, and confirm_delivery is accepted after expires_at
