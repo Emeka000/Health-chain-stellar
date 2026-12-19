@@ -158,9 +158,12 @@ Manages hospital blood request lifecycle and cross-contract authorization with I
 | `authorize_rider(rider)` | Admin | Allows rider/delivery person participation | Important |
 | `revoke_rider(rider)` | Admin | Removes rider authorization | Important |
 | `cancel_request(request_id, caller, reason)` | Hospital or Admin | Cancels request; releases inventory reservation | Important |
+| `update_request_status(caller, request_id, new_status, reason)` | Admin; assigned Rider (`Approved → InProgress`); `RequestApprove` scope holder (`Pending → Approved`) | Drives the request lifecycle | **CRITICAL** |
+| `set_identity_contract(identity)` | Admin | Chooses the identity contract whose permission scopes Requests honors | Important |
 
 **Cross-Contract Calls Made by Requests:**
 - `inventory.release_reservation_by_contract(requests_contract_addr, reservation_id)` — **uses cross-contract authorization pattern**
+- `identity.has_scope(caller, RequestApprove)` — read-only, when a non-admin approves a request (see [Permission Scopes](#permission-scopes))
 
 **Key Authorization Pattern - Cross-Contract Authorization:**
 
@@ -246,11 +249,42 @@ Registry of organizations, roles, and badges. Ancillary to core workflow.
 | `unverify_organization(org_id, reason)` | Admin | Revokes verification | Important |
 | `grant_role(grantee, role, expires_at)` | Admin | Assigns role (Admin, BloodBank, Hospital, Donor, Rider, Custom) | Important |
 | `revoke_role(grantee, role)` | Admin | Removes role; cannot revoke last Admin | Important |
+| `grant_scope(admin, address, scope)` | Admin | Grants a `PermissionScope` (see [Permission Scopes](#permission-scopes)) | Important |
+| `revoke_scope(admin, address, scope)` | Admin | Revokes a `PermissionScope`; consumers see it on their next call | Important |
+| `rebuild_top_rated(admin, org_type, start)` | Admin | Recomputes part of the bounded top-rated board (paginated) | Minor |
 | `record_delivery_proof(request_id, org_id, recipient, quantity_ml, temp_ok)` | Rider | Records proof of delivery | Important |
 | `propose_admin(current_admin, new_admin)` | Admin | Starts two-step admin transfer | Important |
 | `accept_admin(new_admin)` | Proposed admin | Completes admin transfer | Important |
 
-**No critical authorization challenges** — standalone contract with no forced dependencies.
+**No critical authorization challenges** — standalone contract with no forced dependencies. Its permission scopes, however, are honored by Requests once Requests is pointed at it, so identity admins gain delegated authority there (see below).
+
+---
+
+## Permission Scopes
+
+Identity stores fine-grained `PermissionScope` grants per address (`grant_scope` / `revoke_scope`, read with `has_scope`). **A scope by itself grants nothing.** It only changes what an address can do in a contract that reads it with `identity.has_scope`, and only after that contract's admin has opted in by configuring the identity contract.
+
+### Semantics
+
+- **Additive delegation.** A scope lets a non-admin address perform one narrowly defined action that would otherwise be admin-only. It never restricts the consuming contract's own admin, rider or hospital paths.
+- **Checked live.** Consumers call `has_scope` on every gated call; nothing is cached. `revoke_scope` takes effect on the next transaction.
+- **Opt-in per consumer.** Until a consumer's admin sets the identity contract (`requests.set_identity_contract`), scope grants confer nothing there.
+- **Fails closed.** If the configured identity contract cannot be called (wrong address, missing function, trap), the gated action fails with `IdentityCallFailed`. No identity configured, or the scope not held, gives `Unauthorized`.
+- **Trust.** Opting in means trusting every identity `Admin`-role holder to delegate that action, since any of them can call `grant_scope`.
+- Identity's pause blocks `grant_scope` / `revoke_scope`, not `has_scope`. Pause the consuming contract to stop the gated action itself.
+
+### Enforcement status
+
+| Scope | Enforced by | Exact permission |
+|---|---|---|
+| `RequestApprove` | Requests `update_request_status` | Move a request `Pending → Approved`. Not the `InProgress → Approved` failed-delivery retry, and no other transition. |
+| `InventoryWrite` | — | **Not enforced.** Granting it has no effect. |
+| `DispatchOverride` | — | **Not enforced.** Granting it has no effect. |
+| `DisputeResolve` | — | **Not enforced.** Granting it has no effect. |
+| `VerificationAdmin` | — | **Not enforced.** Granting it has no effect. |
+| `SettlementRelease` | — | **Not enforced.** Granting it has no effect. |
+
+A scope listed as not enforced is reserved: a future consumer must add an entry here, with tests, before operators rely on it. The Requests contract mirrors the `PermissionScope` enum, so a new variant must be added to both in the same order and with the same names.
 
 ---
 
@@ -419,6 +453,7 @@ The `initialize-contracts.sh` script must verify that every trust edge it create
 | `payments initialize --coordinator` | Payments | Coordinator | `release_escrow()` receives auth from Coordinator |
 | `temperature set-temperature-oracle` | Coordinator | TemperatureOracle | `flag_temperature_breach()` only callable by oracle or admin |
 | `inventory set-requests-contract` (if needed) | Inventory | RequestsContract | `release_reservation_by_contract()` verifies caller address |
+| `requests set-identity-contract` (optional) | Requests | IdentityContract | `update_request_status()` calls `identity.has_scope()` for `RequestApprove` |
 
 **Validation rule:** Every trust edge in authority-model.md must correspond to a set_* call in initialize-contracts.sh, and vice versa.
 

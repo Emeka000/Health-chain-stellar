@@ -47,6 +47,9 @@ pub enum ContractError {
     RequestNotExpired = 324,
     /// No trusted coordinator contract has been configured.
     CoordinatorContractNotSet = 325,
+    /// The identity contract consulted for a permission scope could not be
+    /// called (wrong address, missing `has_scope`, trap). Fails closed.
+    IdentityCallFailed = 326,
 }
 
 #[cfg(test)]
@@ -84,6 +87,7 @@ mod tests {
             ContractError::InventoryReleaseFailed,
             ContractError::RequestNotExpired,
             ContractError::CoordinatorContractNotSet,
+            ContractError::IdentityCallFailed,
         ];
 
         for i in 0..all.len() {

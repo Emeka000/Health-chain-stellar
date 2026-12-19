@@ -1,6 +1,17 @@
 use crate::error::ContractError;
 use soroban_sdk::{contractevent, contracttype, Address, Map, String, Symbol, Vec};
 
+/// Blood component type with clinically correct shelf lives.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq, Copy)]
+pub enum BloodComponent {
+    WholeBlood,
+    RedCells,
+    Platelets,
+    Plasma,
+    Cryoprecipitate,
+}
+
 /// Blood type enumeration supporting all major blood groups
 ///
 /// Each variant represents a unique combination of ABO and Rh blood typing:
@@ -82,7 +93,7 @@ pub struct BloodUnit {
     /// Blood type (A+, A-, B+, B-, AB+, AB-, O+, O-)
     pub blood_type: BloodType,
 
-    /// Product component; legacy registration defaults to WholeBlood.
+    /// Blood component (WholeBlood, RedCells, Platelets, Plasma, Cryoprecipitate)
     pub component: BloodComponent,
 
     /// Volume in milliliters (ml)
@@ -371,6 +382,12 @@ pub enum DataKey {
     /// `release_reservation_by_contract`. Only this address is permitted;
     /// any other address is rejected regardless of `require_auth`.
     RequestsContractId,
+
+    /// Address of the trusted coordinator contract. It may pass its own
+    /// address as `authorized_by` to `update_status` / `mark_delivered` to
+    /// drive the workflow transitions (reserve, ship, deliver, release)
+    /// without an inventory-admin or blood-bank signature.
+    CoordinatorContractId,
 
     AvailableBloodTypeIndexMeta(BloodType),
     AvailableBloodTypeIndexPage(BloodType, u32),
