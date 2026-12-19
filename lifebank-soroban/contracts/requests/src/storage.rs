@@ -76,6 +76,16 @@ pub fn get_coordinator_contract(env: &Env) -> Option<Address> {
     env.storage().instance().get(&DataKey::CoordinatorContract)
 }
 
+pub fn set_identity_contract(env: &Env, identity_contract: &Address) {
+    env.storage()
+        .instance()
+        .set(&DataKey::IdentityContract, identity_contract);
+}
+
+pub fn get_identity_contract(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::IdentityContract)
+}
+
 pub fn set_request_counter(env: &Env, value: u64) {
     env.storage()
         .instance()

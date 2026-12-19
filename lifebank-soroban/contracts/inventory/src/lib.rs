@@ -565,7 +565,7 @@ impl InventoryContract {
     }
 
     /// Return one page of currently available units for matching.
-    pub fn get_available_units_by_blood_type_page(
+    pub fn get_available_units_by_type_page(
         env: Env,
         blood_type: BloodType,
         page: u32,
@@ -581,7 +581,7 @@ impl InventoryContract {
     ///
     /// The total page count is this value plus one, except that a newly
     /// initialized empty index also returns zero and has an empty page zero.
-    pub fn get_available_blood_type_page_count(env: Env, blood_type: BloodType) -> u32 {
+    pub fn get_available_type_page_count(env: Env, blood_type: BloodType) -> u32 {
         let meta_key = DataKey::AvailableBloodTypeIndexMeta(blood_type);
         env.storage().persistent().get(&meta_key).unwrap_or(0u32)
     }
@@ -591,7 +591,7 @@ impl InventoryContract {
     ///
     /// The admin should call this for every existing blood-type page before
     /// relying on matching against the available index. It is safe to repeat.
-    pub fn backfill_available_blood_type_index_page(
+    pub fn backfill_available_type_page(
         env: Env,
         admin: Address,
         blood_type: BloodType,
@@ -1641,6 +1641,39 @@ impl InventoryContract {
         env.storage().instance().get(&DataKey::RequestsContractId)
     }
 
+    /// Set the trusted coordinator contract address. Only admin can call this.
+    ///
+    /// Once set, this contract may pass its own address as `authorized_by` to
+    /// `update_status` / `mark_delivered` for the workflow transitions
+    /// (`Reserved`, `InTransit`, `Delivered`, `Available`). Any other address
+    /// is rejected regardless of `require_auth`.
+    ///
+    /// # Errors
+    /// - `Unauthorized`: caller is not the admin
+    pub fn set_coordinator_contract(
+        env: Env,
+        admin: Address,
+        coordinator_contract_id: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored_admin = storage::get_admin(&env);
+        if admin != stored_admin {
+            return Err(ContractError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CoordinatorContractId, &coordinator_contract_id);
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Get the configured coordinator contract address, if any.
+    pub fn get_coordinator_contract(env: Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CoordinatorContractId)
+    }
+
     /// Configure the trusted temperature contract that can mark units
     /// compromised following a sustained cold-chain excursion.
     pub fn set_temperature_contract(
@@ -1661,7 +1694,7 @@ impl InventoryContract {
 
     /// Apply a compromise transition requested by the configured temperature
     /// contract. The status/history/event update is idempotent.
-    pub fn mark_compromised_from_temperature(
+    pub fn mark_compromised_by_temperature(
         env: Env,
         temperature_contract: Address,
         unit_id: u64,

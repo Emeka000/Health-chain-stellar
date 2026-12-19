@@ -32,6 +32,8 @@ pub enum DataKey {
     /// can grow without hitting the per-entry size limit.
     HospitalRequestAt(Address, u32),
     CoordinatorContract,          // Trusted coordinator contract allowed to drive request status
+    /// Identity contract consulted for `PermissionScope` grants (#1988).
+    IdentityContract,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

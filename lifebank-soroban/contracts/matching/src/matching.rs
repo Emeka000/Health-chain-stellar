@@ -8,7 +8,10 @@
 ///   higher when results from multiple requests are compared externally.
 /// - Partial matching is supported: if total available volume < requested, we
 ///   return whatever we found rather than failing.
-use soroban_sdk::{Env, Vec};
+/// - Every selection comes from a single blood bank. The coordinator's
+///   `allocate_units` reserves a set through one bank and rejects a set that
+///   spans banks with `MixedBloodBanks`, so a mixed set is unusable (#1991).
+use soroban_sdk::{Address, Env, Map, Vec};
 
 use crate::types::{
     BloodComponent, BloodStatus, BloodType, BloodUnit, MatchKind, MatchedUnit, Urgency,
@@ -287,12 +290,16 @@ pub fn sort_by_expiration(units: &mut Vec<BloodUnit>) {
 /// `MatchedUnit` with scores attached.
 ///
 /// Strategy:
-/// 1. Filter to `Available` units only.
+/// 1. Filter to `Available`, unexpired units only.
 /// 2. Separate into exact-match and compatible-match buckets.
 /// 3. Sort each bucket by expiration ascending (FIFO).
-/// 4. Drain exact bucket first, then compatible bucket.
-/// 5. Support partial matching — stop when `needed_ml` is satisfied or
-///    candidates are exhausted.
+/// 4. Pick one blood bank (see `select_units_for_component`) and drain its
+///    exact units first, then its compatible units.
+/// 5. Support partial matching — stop when `needed_ml` is satisfied or the
+///    chosen bank's candidates are exhausted.
+///
+/// This helper assumes a `RedCells` request; use `select_units_for_component`
+/// for any other component.
 pub fn select_units(
     env: &Env,
     candidates: Vec<BloodUnit>,
@@ -314,6 +321,20 @@ pub fn select_units(
     )
 }
 
+/// Component-aware version of `select_units`. Every returned unit belongs to
+/// the same blood bank.
+///
+/// The bank is chosen by simulating the exact-then-compatible FIFO fill for
+/// each bank in one pass over the ranked candidates, then comparing banks by:
+/// 1. matched volume, capped at `needed_ml` (a bank that fills the whole
+///    request always beats one that cannot);
+/// 2. least volume taken from compatible (non-exact) units, to preserve
+///    compatible stock such as O-negative;
+/// 3. earliest expiry among the units it would use (FIFO across banks);
+/// 4. the order in which banks first appear in the ranking (deterministic).
+///
+/// When no single bank can fill the request, the best bank's units are
+/// returned as a partial match rather than combining banks.
 pub fn select_units_for_component(
     env: &Env,
     candidates: Vec<BloodUnit>,
@@ -324,6 +345,11 @@ pub fn select_units_for_component(
     bank_hint: Option<&soroban_sdk::Address>,
     now_timestamp: u64,
 ) -> Vec<MatchedUnit> {
+    let mut result: Vec<MatchedUnit> = Vec::new(env);
+    if needed_ml == 0 {
+        return result;
+    }
+
     // Partition into exact / compatible buckets
     let mut exact: Vec<BloodUnit> = Vec::new(env);
     let mut compatible: Vec<BloodUnit> = Vec::new(env);
@@ -354,68 +380,129 @@ pub fn select_units_for_component(
     sort_by_expiration(&mut exact);
     sort_by_expiration(&mut compatible);
 
-    let mut result: Vec<MatchedUnit> = Vec::new(env);
+    let best_bank = match choose_bank(env, &exact, &compatible, needed_ml) {
+        Some(bank) => bank,
+        None => return result,
+    };
+
     let mut remaining = needed_ml;
-
-    // Drain exact matches first
-    for i in 0..exact.len() {
-        if remaining == 0 {
-            break;
+    for (bucket, kind) in [
+        (&exact, MatchKind::Exact),
+        (&compatible, MatchKind::Compatible),
+    ] {
+        for i in 0..bucket.len() {
+            if remaining == 0 {
+                break;
+            }
+            let unit = bucket.get(i).unwrap();
+            if unit.bank_id != best_bank {
+                continue;
+            }
+            let taken = unit.quantity_ml.min(remaining);
+            let s = score_unit(
+                &unit,
+                request_blood_type,
+                request_urgency,
+                bank_hint,
+                now_timestamp,
+            );
+            result.push_back(MatchedUnit {
+                unit_id: unit.id,
+                blood_type: unit.blood_type,
+                quantity_ml: taken,
+                bank_id: unit.bank_id.clone(),
+                expiration_timestamp: unit.expiration_timestamp,
+                score: s,
+                match_kind: kind,
+            });
+            remaining -= taken;
         }
-        let unit = exact.get(i).unwrap();
-        let taken = if unit.quantity_ml <= remaining {
-            unit.quantity_ml
-        } else {
-            remaining
-        };
-        let s = score_unit(
-            &unit,
-            request_blood_type,
-            request_urgency,
-            bank_hint,
-            now_timestamp,
-        );
-        result.push_back(MatchedUnit {
-            unit_id: unit.id,
-            blood_type: unit.blood_type,
-            quantity_ml: taken,
-            bank_id: unit.bank_id.clone(),
-            expiration_timestamp: unit.expiration_timestamp,
-            score: s,
-            match_kind: MatchKind::Exact,
-        });
-        remaining -= taken;
-    }
-
-    // Then compatible matches
-    for i in 0..compatible.len() {
-        if remaining == 0 {
-            break;
-        }
-        let unit = compatible.get(i).unwrap();
-        let taken = if unit.quantity_ml <= remaining {
-            unit.quantity_ml
-        } else {
-            remaining
-        };
-        let s = score_unit(
-            &unit,
-            request_blood_type,
-            request_urgency,
-            bank_hint,
-            now_timestamp,
-        );
-        result.push_back(MatchedUnit {
-            unit_id: unit.id,
-            blood_type: unit.blood_type,
-            quantity_ml: taken,
-            bank_id: unit.bank_id.clone(),
-            expiration_timestamp: unit.expiration_timestamp,
-            score: s,
-            match_kind: MatchKind::Compatible,
-        });
-        remaining -= taken;
     }
 
     result
+}
+
+/// Per-bank outcome of the simulated FIFO fill used by `choose_bank`.
+struct BankFill {
+    filled_ml: u32,
+    compatible_ml: u32,
+    earliest_expiry: u64,
+}
+
+impl BankFill {
+    /// Whether `self` is a strictly better bank than `other` (see
+    /// `select_units_for_component` for the ordering).
+    fn beats(&self, other: &BankFill) -> bool {
+        if self.filled_ml != other.filled_ml {
+            return self.filled_ml > other.filled_ml;
+        }
+        if self.compatible_ml != other.compatible_ml {
+            return self.compatible_ml < other.compatible_ml;
+        }
+        self.earliest_expiry < other.earliest_expiry
+    }
+}
+
+/// Simulate the exact-then-compatible FIFO fill for every bank in a single
+/// pass and return the best bank, or None when there are no candidates.
+/// Cost is linear in the number of candidates (one map lookup per unit).
+fn choose_bank(
+    env: &Env,
+    exact: &Vec<BloodUnit>,
+    compatible: &Vec<BloodUnit>,
+    needed_ml: u32,
+) -> Option<Address> {
+    // bank -> index into the parallel vectors below, in first-seen order.
+    let mut index: Map<Address, u32> = Map::new(env);
+    let mut banks: Vec<Address> = Vec::new(env);
+    let mut filled: Vec<u32> = Vec::new(env);
+    let mut compatible_ml: Vec<u32> = Vec::new(env);
+    let mut earliest: Vec<u64> = Vec::new(env);
+
+    for (bucket, is_compatible) in [(exact, false), (compatible, true)] {
+        for i in 0..bucket.len() {
+            let unit = bucket.get(i).unwrap();
+            let idx = match index.get(unit.bank_id.clone()) {
+                Some(idx) => idx,
+                None => {
+                    let idx = banks.len();
+                    index.set(unit.bank_id.clone(), idx);
+                    banks.push_back(unit.bank_id.clone());
+                    filled.push_back(0);
+                    compatible_ml.push_back(0);
+                    earliest.push_back(u64::MAX);
+                    idx
+                }
+            };
+            let have = filled.get(idx).unwrap();
+            if have >= needed_ml {
+                continue;
+            }
+            let taken = unit.quantity_ml.min(needed_ml - have);
+            filled.set(idx, have + taken);
+            if is_compatible {
+                compatible_ml.set(idx, compatible_ml.get(idx).unwrap() + taken);
+            }
+            if unit.expiration_timestamp < earliest.get(idx).unwrap() {
+                earliest.set(idx, unit.expiration_timestamp);
+            }
+        }
+    }
+
+    let mut best: Option<(u32, BankFill)> = None;
+    for idx in 0..banks.len() {
+        let fill = BankFill {
+            filled_ml: filled.get(idx).unwrap(),
+            compatible_ml: compatible_ml.get(idx).unwrap(),
+            earliest_expiry: earliest.get(idx).unwrap(),
+        };
+        let better = match &best {
+            None => true,
+            Some((_, current)) => fill.beats(current),
+        };
+        if better {
+            best = Some((idx, fill));
+        }
+    }
+    best.map(|(idx, _)| banks.get(idx).unwrap())
 }
