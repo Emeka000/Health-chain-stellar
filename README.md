@@ -111,3 +111,6 @@ For contract deployment, full environment variable reference, and contributor gu
 
 <!-- handsoff-issue-1842 -->
 - #1842: [lifebank/coordinator] Workflow expiry is a fixed 6 hours for every request, and isn't configurable
+
+<!-- handsoff-issue-1965 -->
+- #1965: [lifebank/inventory] Compromise paths do not sync the registry or remove reservation refs
