@@ -111,3 +111,6 @@ For contract deployment, full environment variable reference, and contributor gu
 
 <!-- handsoff-issue-1842 -->
 - #1842: [lifebank/coordinator] Workflow expiry is a fixed 6 hours for every request, and isn't configurable
+
+<!-- handsoff-issue-1947 -->
+- #1947: [lifebank/inventory] Crate does not compile: missing DataKey::CoordinatorContractId, and a 38-char function name exceeds the 32-char Soroban limit
