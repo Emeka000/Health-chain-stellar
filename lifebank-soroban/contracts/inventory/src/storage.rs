@@ -1,8 +1,25 @@
-use crate::types::{BloodStatus, BloodType, BloodUnit, DataKey, StatusChangeHistory};
+use crate::types::{
+    BloodComponent, BloodStatus, BloodType, BloodUnit, DataKey, StatusChangeHistory,
+};
 use soroban_sdk::{Address, Env, String, Vec};
 
 pub const SECONDS_PER_DAY: u64 = 86400;
 pub const BLOOD_SHELF_LIFE_DAYS: u64 = 35;
+/// Platelets are clinically expired ~5 days after collection (room-temperature agitation).
+pub const PLATELETS_SHELF_LIFE_DAYS: u64 = 5;
+/// Frozen plasma and cryoprecipitate keep ~1 year when stored frozen.
+pub const FROZEN_COMPONENT_SHELF_LIFE_DAYS: u64 = 365;
+
+/// Shelf life in days for a given blood component (issue #1814).
+pub fn shelf_life_days(component: BloodComponent) -> u64 {
+    match component {
+        BloodComponent::WholeBlood | BloodComponent::RedCells => BLOOD_SHELF_LIFE_DAYS,
+        BloodComponent::Platelets => PLATELETS_SHELF_LIFE_DAYS,
+        BloodComponent::Plasma | BloodComponent::Cryoprecipitate => {
+            FROZEN_COMPONENT_SHELF_LIFE_DAYS
+        }
+    }
+}
 
 /// Per-component shelf life in days (clinical standard values).
 pub const SHELF_LIFE_WHOLE_BLOOD_DAYS: u64 = 35;

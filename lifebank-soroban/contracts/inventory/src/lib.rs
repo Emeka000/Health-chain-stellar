@@ -421,14 +421,8 @@ impl InventoryContract {
         // expiration checks (which compare against env.ledger().timestamp())
         // are always consistent with the stored values.
         let current_time = env.ledger().timestamp();
-        let shelf_life_days = match component {
-            crate::types::BloodComponent::WholeBlood => storage::SHELF_LIFE_WHOLE_BLOOD_DAYS,
-            crate::types::BloodComponent::RedCells => storage::SHELF_LIFE_RED_CELLS_DAYS,
-            crate::types::BloodComponent::Platelets => storage::SHELF_LIFE_PLATELETS_DAYS,
-            crate::types::BloodComponent::Plasma => storage::SHELF_LIFE_PLASMA_DAYS,
-            crate::types::BloodComponent::Cryoprecipitate => storage::SHELF_LIFE_CRYOPRECIPITATE_DAYS,
-        };
-        let expiration_timestamp = current_time + (shelf_life_days * storage::SECONDS_PER_DAY);
+        let expiration_timestamp =
+            current_time + (storage::shelf_life_days(component) * storage::SECONDS_PER_DAY);
 
         let blood_unit = BloodUnit {
             id: blood_unit_id,
