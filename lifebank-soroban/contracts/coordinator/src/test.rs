@@ -35,3 +35,24 @@ fn test_blood_request_mirror_matches_requests_contract() {
     let allocation = coordinator_client.allocate_request(&request_id, &donor);
     assert_eq!(allocation.quantity_ml, decoded.quantity_ml);
 }
+
+#[test]
+fn test_flag_temperature_breach_requires_oracle() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator_id = env.register_contract(None, CoordinatorContract);
+    let coordinator_client = CoordinatorContractClient::new(&env, &coordinator_id);
+
+    let oracle = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    let workflow_id = 1u64;
+
+    coordinator_client.set_oracle(&oracle);
+
+    let result = coordinator_client.try_flag_temperature_breach(&attacker, &workflow_id);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+
+    let result = coordinator_client.try_flag_temperature_breach(&oracle, &workflow_id);
+    assert!(result.is_ok());
+}
