@@ -56,3 +56,69 @@ fn test_flag_temperature_breach_requires_oracle() {
     let result = coordinator_client.try_flag_temperature_breach(&oracle, &workflow_id);
     assert!(result.is_ok());
 }
+
+#[test]
+fn test_unwind_awaiting_receipt_disputed_refund_outcome() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator_id = env.register_contract(None, CoordinatorContract);
+    let coordinator_client = CoordinatorContractClient::new(&env, &coordinator_id);
+
+    let donor = Address::generate(&env);
+    let workflow = Workflow {
+        id: 1,
+        request_id: 1,
+        donor: donor.clone(),
+        state: WorkflowState::AwaitingReceipt,
+        payment_status: PaymentStatus::Disputed,
+        quantity_ml: 500,
+    };
+    env.storage()
+        .instance()
+        .set(&Symbol::new(&env, "workflow"), &workflow);
+
+    let result = coordinator_client.try_unwind_workflow(&workflow.id);
+    assert_eq!(result, Err(Ok(Error::PaymentDisputed)));
+
+    let stored: Workflow = env
+        .storage()
+        .instance()
+        .get(&Symbol::new(&env, "workflow"))
+        .unwrap();
+    assert_eq!(stored.state, WorkflowState::AwaitingReceipt);
+    assert_eq!(stored.payment_status, PaymentStatus::Disputed);
+}
+
+#[test]
+fn test_unwind_awaiting_receipt_disputed_release_outcome() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let coordinator_id = env.register_contract(None, CoordinatorContract);
+    let coordinator_client = CoordinatorContractClient::new(&env, &coordinator_id);
+
+    let donor = Address::generate(&env);
+    let workflow = Workflow {
+        id: 2,
+        request_id: 2,
+        donor: donor.clone(),
+        state: WorkflowState::AwaitingReceipt,
+        payment_status: PaymentStatus::Disputed,
+        quantity_ml: 500,
+    };
+    env.storage()
+        .instance()
+        .set(&Symbol::new(&env, "workflow"), &workflow);
+
+    let result = coordinator_client.try_unwind_workflow(&workflow.id);
+    assert_eq!(result, Err(Ok(Error::PaymentDisputed)));
+
+    let stored: Workflow = env
+        .storage()
+        .instance()
+        .get(&Symbol::new(&env, "workflow"))
+        .unwrap();
+    assert_eq!(stored.state, WorkflowState::AwaitingReceipt);
+    assert_eq!(stored.payment_status, PaymentStatus::Disputed);
+}
