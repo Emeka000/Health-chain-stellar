@@ -40,17 +40,21 @@
 |---|---|---|---|
 | `submit_rating` | `env, caller: Address, entity_id: u64, score: i64, timestamp: u64` | `Result<ReputationScore, Error>` | Signed by Admin. Score scaled ×100 (e.g., 300 = 3.0). Timestamp must not exceed ledger time. |
 | `record_assignment` | `env, caller: Address, entity_id: u64, completed: bool, response_secs: u64, timestamp: u64` | `Result<ReputationScore, Error>` | Signed by Admin. Records assignment attempt; increments completion count if `completed=true`. Returns recalculated score. |
-| `update_from_event` | `env, entity_id: u64, event: ReputationInputEvent` | `Result<ReputationScore, Error>` | Public (no signature required) |
+| `update_from_event` | `env, caller: Address, event_id: BytesN<32>, event_kind: u32, entity_id: u64, completed: bool, response_secs: u64, timestamp: u64` | `Result<ReputationScore, Error>` | Signed by Admin. `event_id` is an idempotency key (e.g. hash of source tx hash + event index); each id is applied once, and a replay returns `EventAlreadyProcessed`. An event that fails is not marked and may be resubmitted. |
 | `flag_fraud` | `env, caller: Address, entity_id: u64` | `Result<ReputationScore, Error>` | Signed by Admin. Increments fraud flag count; applies immediate penalty. |
 | `apply_penalty` | `env, caller: Address, entity_id: u64, violation_type: ViolationType` | `Result<(u32, ReputationScore), Error>` | Signed by Admin. Returns `(penalty_id, new_score)`. Penalties expire after 60 days. |
-| `appeal_penalty` | `env, caller: Address, entity_id: u64, penalty_id: u32` | `Result<ReputationScore, Error>` | Signed by entity (or Admin on behalf). Marks penalty as appealed; admin must `resolve_penalty`. |
-| `resolve_penalty` | `env, caller: Address, entity_id: u64, penalty_id: u32, upheld: bool` | `Result<ReputationScore, Error>` | Signed by Admin. If `upheld=true`, keeps penalty; if `upheld=false`, removes it. Returns new score. |
+| `set_entity_owner` | `env, caller: Address, entity_id: u64, owner: Address` | `Result<(), Error>` | Signed by Admin. Registers the address allowed to act for the entity (e.g. appeal). Emits `EntityOwnerSet`. |
+| `appeal_penalty` | `env, caller: Address, entity_id: u64, penalty_id: u32` | `Result<(), Error>` | Signed by the entity's registered owner, or by Admin on its behalf. Only `Active` penalties can be appealed. Emits `PenaltyAppealed`. |
+| `resolve_penalty` | `env, entity_id: u64, penalty_id: u32, should_remove: bool` | `Result<ReputationScore, Error>` | Signed by Admin. Only `Active` penalties. `should_remove=true` sets status `Overturned`, `false` sets `Resolved`; either way the record stays in history and stops counting. Emits `PenaltyResolved`. |
 
 ### Score Query
 
 | Function | Parameters | Returns | Auth |
 |---|---|---|---|
-| `calculate_reputation` | `env, entity_id: u64` | `Result<ReputationScore, Error>` | Public. Returns detailed breakdown including components and penalties. |
+| `get_reputation` | `env, entity_id: u64` | `Result<ReputationScore, Error>` | Public, read-only. Computes the score as of the current ledger time without persisting anything; works while paused. |
+| `calculate_reputation` | `env, caller: Address, entity_id: u64` | `Result<ReputationScore, Error>` | Signed by Admin; blocked while paused. Recomputes and persists the score (e.g. to apply accrued decay) and emits `ReputationUpdated`. |
+| `get_penalty` | `env, entity_id: u64, penalty_id: u32` | `Result<PenaltyRecord, Error>` | Public. Includes resolved and overturned penalties. |
+| `get_entity_owner` | `env, entity_id: u64` | `Option<Address>` | Public. |
 | `get_score` | `env, entity_id: u64` | `Option<ReputationScore>` | Public (returns None if entity has no input). |
 | `get_input` | `env, entity_id: u64` | `Option<ReputationInput>` | Public (internal input data; for debugging). |
 
@@ -68,6 +72,8 @@
 | `DataKey::RatingScaleConfig` | Instance | Instance lifetime | Min/max rating bounds |
 | `DataKey::DecayConfig` | Instance | Instance lifetime | Decay period, half-life, minimum interactions |
 | `DataKey::BadgeConfig` | Instance | Instance lifetime | Badge award thresholds |
+| `DataKey::EntityOwner(u64)` | Persistent | INPUT_TTL_LEDGERS | Address allowed to act for the entity (appeals) |
+| `DataKey::ProcessedEvent(BytesN<32>)` | Persistent | INPUT_TTL_LEDGERS | Marker for an `update_from_event` id that has been applied |
 
 ### TTL Constants
 - `INPUT_TTL_LEDGERS`: Persistent storage for inputs and scores; refreshed on each update to stay alive (~60 days).
@@ -125,10 +131,16 @@ pub struct PenaltyRecord {
     pub id: u32,
     pub violation_type: ViolationType,
     pub timestamp: u64,              // When penalty was applied
-    pub is_resolved: bool,           // Admin has called `resolve_penalty`
+    pub status: PenaltyStatus,       // Active, Resolved or Overturned
     pub is_appealed: bool,           // Entity appealed; awaiting admin decision
 }
 ```
+
+### `PenaltyStatus`
+```rust
+pub enum PenaltyStatus { Active = 0, Resolved = 1, Overturned = 2 }
+```
+Only `Active` penalties count against the score. Penalties are never deleted by `resolve_penalty`.
 
 ### `RatingScaleConfig`
 ```rust
@@ -254,16 +266,16 @@ Final = clamp(1375, 0, 10000) = 1375 (= 13.75 score)
 
 | Code | Name | Meaning |
 |---|---|---|
-| 100 | `NotInitialized` | Contract not initialized |
-| 101 | `AlreadyInitialized` | `initialize` called twice |
-| 102 | `Unauthorized` | Caller not permitted (not admin, etc.) |
-| 103 | `ContractPaused` | All state mutations blocked while paused |
-| 104 | `EntityNotFound` | No input record for this `entity_id` |
-| 105 | `InvalidRating` | Rating outside configured min/max |
-| 106 | `InvalidTimestamp` | Timestamp exceeds current ledger time |
-| 107 | `PenaltyNotFound` | Penalty ID does not exist |
-| 108 | `PenaltyAlreadyResolved` | Penalty already resolved; cannot resolve twice |
-| 109 | `PenaltyNotAppealable` | Penalty resolved or already appealed |
+| 400 | `InvalidRating` | Rating outside configured min/max |
+| 401 | `InvalidInput` | Invalid argument (e.g. future timestamp, unknown event kind, bad config) |
+| 402 | `EntityNotFound` | No input record for this `entity_id` |
+| 403 | `NotAuthorized` | Caller not permitted |
+| 404 | `PenaltyNotFound` | Penalty ID does not exist |
+| 405 | `AlreadyInitialized` | `initialize` called twice |
+| 406 | `NotInitialized` | Contract not initialized |
+| 407 | `ContractPaused` | State mutations blocked while paused |
+| 408 | `EventAlreadyProcessed` | `update_from_event` id has already been applied |
+| 409 | `PenaltyNotActive` | Penalty is already resolved or overturned |
 
 ---
 
@@ -275,4 +287,5 @@ Final = clamp(1375, 0, 10000) = 1375 (= 13.75 score)
 4. **Ratings Storage**: Only the 100 most recent ratings are kept; older ones are dropped on insertion.
 5. **Penalty Expiry**: Violations expire after 60 days. Expired penalties still appear in history but do not affect the score until they expire (then they are ignored in calculations).
 6. **Admin Transfer**: Uses propose/accept pattern. Proposed admin must accept to finalize.
-7. **Pause/Unpause**: Pausing blocks `submit_rating`, `record_assignment`, `flag_fraud`, `apply_penalty`, `resolve_penalty`, `appeal_penalty`, and config setters. Query functions remain available.
+7. **Pause/Unpause**: Pausing blocks `submit_rating`, `record_assignment`, `update_from_event`, `flag_fraud`, `calculate_reputation`, `apply_penalty`, `resolve_penalty`, `appeal_penalty`, `set_entity_owner`, and config setters. Query functions (`get_reputation`, `get_score`, `get_input`, `get_penalty`) remain available.
+8. **Events**: Penalty actions emit `PenaltyApplied` (`["penalty", "applied"]`), `PenaltyAppealed` (`["penalty", "appealed"]`) and `PenaltyResolved` (`["penalty", "resolved"]`).

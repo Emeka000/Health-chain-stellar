@@ -62,6 +62,21 @@ pub enum ViolationType {
     Serious = 2,
 }
 
+/// Lifecycle state of a penalty. Penalties are never deleted by
+/// `resolve_penalty`; an overturned penalty stays in the history with
+/// `Overturned` so the decision remains auditable.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenaltyStatus {
+    /// Counts against the score (subject to recovery and expiry).
+    Active = 0,
+    /// Closed by the admin; no longer counts against the score.
+    Resolved = 1,
+    /// Dismissed by the admin (e.g. after a successful appeal); no longer
+    /// counts against the score.
+    Overturned = 2,
+}
+
 /// A record of a penalty applied to an entity.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +84,7 @@ pub struct PenaltyRecord {
     pub id: u32,
     pub violation_type: ViolationType,
     pub timestamp: u64,
-    pub is_resolved: bool,
+    pub status: PenaltyStatus,
     pub is_appealed: bool,
 }
 
@@ -166,6 +181,8 @@ pub enum Error {
     AlreadyInitialized = 405,
     NotInitialized = 406,
     ContractPaused = 407,
+    EventAlreadyProcessed = 408,
+    PenaltyNotActive = 409,
 }
 
 /// Storage key for persisted reputation scores.
@@ -181,6 +198,10 @@ pub enum DataKey {
     BadgeConfig,
     Paused,
     PendingAdmin,
+    /// Marker for an `update_from_event` id that has already been applied.
+    ProcessedEvent(BytesN<32>),
+    /// entity_id → Address allowed to act for the entity (e.g. appeals).
+    EntityOwner(u64),
 }
 
 // ── Contract events ───────────────────────────────────────────────────────────
@@ -210,6 +231,33 @@ pub struct AdminTransferred {
 #[contractevent(topics = ["upgraded"], data_format = "single-value")]
 pub struct ContractUpgraded {
     pub new_wasm_hash: BytesN<32>,
+}
+
+#[contractevent(topics = ["entity", "owner_set"], data_format = "vec")]
+pub struct EntityOwnerSet {
+    pub entity_id: u64,
+    pub owner: Address,
+}
+
+#[contractevent(topics = ["penalty", "applied"], data_format = "vec")]
+pub struct PenaltyApplied {
+    pub entity_id: u64,
+    pub penalty_id: u32,
+    pub violation_type: ViolationType,
+}
+
+#[contractevent(topics = ["penalty", "appealed"], data_format = "vec")]
+pub struct PenaltyAppealed {
+    pub entity_id: u64,
+    pub penalty_id: u32,
+    pub appellant: Address,
+}
+
+#[contractevent(topics = ["penalty", "resolved"], data_format = "vec")]
+pub struct PenaltyResolved {
+    pub entity_id: u64,
+    pub penalty_id: u32,
+    pub status: PenaltyStatus,
 }
 
 // ── Contract ───────────────────────────────────────────────────────────────────
@@ -349,11 +397,6 @@ impl ReputationContract {
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO);
-    }
-
-    /// Backward-compatible initializer wrapper.
-    pub fn init(env: Env, admin: Address) {
-        Self::initialize(env, admin).unwrap();
     }
 
     pub fn is_initialized(env: Env) -> bool {
@@ -507,6 +550,34 @@ impl ReputationContract {
             })
     }
 
+    // ── Entity owners ──────────────────────────────────────────────────────────
+
+    /// Register (or replace) the address that owns `entity_id`. The owner may
+    /// act on the entity's behalf, e.g. to appeal its penalties. Admin only.
+    pub fn set_entity_owner(
+        env: Env,
+        caller: Address,
+        entity_id: u64,
+        owner: Address,
+    ) -> Result<(), Error> {
+        Self::require_admin_auth(&env, &caller)?;
+        Self::require_not_paused(&env)?;
+        let key = DataKey::EntityOwner(entity_id);
+        env.storage().persistent().set(&key, &owner);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
+        EntityOwnerSet { entity_id, owner }.publish(&env);
+        Ok(())
+    }
+
+    /// Return the registered owner of `entity_id`, if any.
+    pub fn get_entity_owner(env: Env, entity_id: u64) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::EntityOwner(entity_id))
+    }
+
     // ── Write ──────────────────────────────────────────────────────────────────
 
     /// Submit a rating event for an entity and recalculate its score.
@@ -566,8 +637,7 @@ impl ReputationContract {
             .persistent()
             .extend_ttl(&input_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
 
-        let result = Self::calculate_reputation(env.clone(), entity_id)?;
-        Ok(result)
+        Ok(Self::store_score(&env, entity_id, &input))
     }
 
     /// Record a completed or failed assignment and recalculate score.
@@ -626,7 +696,7 @@ impl ReputationContract {
             .persistent()
             .extend_ttl(&input_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
 
-        Self::calculate_reputation(env, entity_id)
+        Ok(Self::store_score(&env, entity_id, &input))
     }
 
     /// Flag an entity for fraud and recalculate score. `caller` must be the
@@ -664,7 +734,7 @@ impl ReputationContract {
             .persistent()
             .extend_ttl(&input_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
 
-        Self::calculate_reputation(env, entity_id)
+        Ok(Self::store_score(&env, entity_id, &input))
     }
 
     /// Generic updater used by off-chain indexers to notify the reputation
@@ -677,9 +747,16 @@ impl ReputationContract {
     /// 0 = payment_complete (treat as a completed assignment)
     /// 1 = dispute_resolved_in_favor (positive outcome for the entity)
     /// 2 = dispute_resolved_against (negative outcome — increments fraud flags)
+    ///
+    /// `event_id` is an idempotency key that uniquely identifies the source
+    /// event (e.g. a hash of its tx hash and event index). Each id is applied
+    /// at most once: a retried or replayed submission returns
+    /// `EventAlreadyProcessed` and leaves the score unchanged.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_from_event(
         env: Env,
         caller: Address,
+        event_id: BytesN<32>,
         event_kind: u32,
         entity_id: u64,
         _completed: bool,
@@ -689,7 +766,12 @@ impl ReputationContract {
         Self::require_admin_auth(&env, &caller)?;
         Self::require_not_paused(&env)?;
 
-        match event_kind {
+        let processed_key = DataKey::ProcessedEvent(event_id);
+        if env.storage().persistent().has(&processed_key) {
+            return Err(Error::EventAlreadyProcessed);
+        }
+
+        let result = match event_kind {
             // Payment completed: record assignment as completed
             0 => Self::record_assignment_after_auth(
                 env.clone(),
@@ -709,7 +791,16 @@ impl ReputationContract {
             // Dispute resolved against the entity: flag fraud (increment fraud counter)
             2 => Self::flag_fraud_after_auth(env.clone(), entity_id, timestamp),
             _ => Err(Error::InvalidInput),
-        }
+        }?;
+
+        // Mark the id only once the update has succeeded, so a rejected event
+        // can be corrected and resubmitted under the same id.
+        env.storage().persistent().set(&processed_key, &true);
+        env.storage()
+            .persistent()
+            .extend_ttl(&processed_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
+
+        Ok(result)
     }
 
     /// Apply a penalty for a violation. Can only be called by admin.
@@ -739,7 +830,7 @@ impl ReputationContract {
             id,
             violation_type: violation,
             timestamp: env.ledger().timestamp(),
-            is_resolved: false,
+            status: PenaltyStatus::Active,
             is_appealed: false,
         });
 
@@ -758,17 +849,38 @@ impl ReputationContract {
             .persistent()
             .extend_ttl(&input_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
 
-        Self::calculate_reputation(env, entity_id)
+        PenaltyApplied {
+            entity_id,
+            penalty_id: id,
+            violation_type: violation,
+        }
+        .publish(&env);
+
+        Ok(Self::store_score(&env, entity_id, &input))
     }
 
-    /// File an appeal for a specific penalty. Caller must be the configured admin.
+    /// File an appeal for a specific penalty. `caller` must be the entity's
+    /// registered owner (see `set_entity_owner`) or the configured admin
+    /// acting on the entity's behalf. Only active penalties can be appealed.
     pub fn appeal_penalty(
         env: Env,
         caller: Address,
         entity_id: u64,
         penalty_id: u32,
     ) -> Result<(), Error> {
-        Self::require_admin_auth(&env, &caller)?;
+        caller.require_auth();
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotAuthorized)?;
+        let owner: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EntityOwner(entity_id));
+        if caller != admin && owner.as_ref() != Some(&caller) {
+            return Err(Error::NotAuthorized);
+        }
         Self::require_not_paused(&env)?;
         let input_key = DataKey::Input(entity_id);
         let mut input: ReputationInput = env
@@ -777,29 +889,33 @@ impl ReputationContract {
             .get(&input_key)
             .ok_or(Error::EntityNotFound)?;
 
-        let mut found = false;
-        for i in 0..input.penalties.len() {
-            let mut p = input.penalties.get(i).unwrap();
-            if p.id == penalty_id {
-                p.is_appealed = true;
-                input.penalties.set(i, p);
-                found = true;
-                break;
-            }
+        let idx = Self::find_penalty(&input.penalties, penalty_id)?;
+        let mut p = input.penalties.get(idx).unwrap();
+        if p.status != PenaltyStatus::Active {
+            return Err(Error::PenaltyNotActive);
         }
-
-        if !found {
-            return Err(Error::PenaltyNotFound);
-        }
+        p.is_appealed = true;
+        input.penalties.set(idx, p);
 
         env.storage().persistent().set(&input_key, &input);
         env.storage()
             .persistent()
             .extend_ttl(&input_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
+
+        PenaltyAppealed {
+            entity_id,
+            penalty_id,
+            appellant: caller,
+        }
+        .publish(&env);
         Ok(())
     }
 
-    /// Resolve or dismiss a penalty (Admin only).
+    /// Resolve or dismiss an active penalty (Admin only).
+    ///
+    /// `should_remove = true` overturns the penalty and `false` marks it
+    /// resolved. Either way it stops counting against the score, and the
+    /// record stays in the entity's penalty history with its new status.
     pub fn resolve_penalty(
         env: Env,
         entity_id: u64,
@@ -821,45 +937,57 @@ impl ReputationContract {
             .get(&input_key)
             .ok_or(Error::EntityNotFound)?;
 
-        let mut found_idx: Option<u32> = None;
-        for i in 0..input.penalties.len() {
-            if input.penalties.get(i).unwrap().id == penalty_id {
-                found_idx = Some(i);
-                break;
-            }
+        let idx = Self::find_penalty(&input.penalties, penalty_id)?;
+        let mut p = input.penalties.get(idx).unwrap();
+        if p.status != PenaltyStatus::Active {
+            return Err(Error::PenaltyNotActive);
         }
-
-        let idx = found_idx.ok_or(Error::PenaltyNotFound)?;
-
-        if should_remove {
-            input.penalties.remove(idx);
+        let status = if should_remove {
+            PenaltyStatus::Overturned
         } else {
-            let mut p = input.penalties.get(idx).unwrap();
-            p.is_resolved = true;
-            input.penalties.set(idx, p);
-        }
+            PenaltyStatus::Resolved
+        };
+        p.status = status;
+        input.penalties.set(idx, p);
 
         env.storage().persistent().set(&input_key, &input);
         env.storage()
             .persistent()
             .extend_ttl(&input_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
-        Self::calculate_reputation(env, entity_id)
+
+        PenaltyResolved {
+            entity_id,
+            penalty_id,
+            status,
+        }
+        .publish(&env);
+
+        Ok(Self::store_score(&env, entity_id, &input))
+    }
+
+    fn find_penalty(penalties: &Vec<PenaltyRecord>, penalty_id: u32) -> Result<u32, Error> {
+        for i in 0..penalties.len() {
+            if penalties.get(i).unwrap().id == penalty_id {
+                return Ok(i);
+            }
+        }
+        Err(Error::PenaltyNotFound)
     }
 
     // ── Core algorithm ─────────────────────────────────────────────────────────
 
-    /// Recalculate and persist the reputation score for `entity_id`.
+    /// Recalculate and persist the reputation score for `entity_id`, e.g. to
+    /// apply inactivity decay or penalty recovery that has accrued since the
+    /// last update. Admin only, and blocked while the contract is paused.
     ///
-    /// Score breakdown (all values ×100):
-    ///
-    /// 1. **Weighted rating** (40%): recency-weighted average of rating events,
-    ///    normalised to 0–100.
-    /// 2. **Completion rate** (30%): `completed / assigned × 100`.
-    /// 3. **Response time** (20%): faster average → higher score (capped at 1 h).
-    /// 4. **Consistency bonus** (10%): low std-dev of ratings → bonus.
-    /// 5. **Fraud penalty** (10%): deducted per confirmed fraud flag.
-    /// 6. **Decay**: inactivity reduces score by 1 pt per 30-day period (max 20 pt).
-    pub fn calculate_reputation(env: Env, entity_id: u64) -> Result<ReputationScore, Error> {
+    /// Use `get_reputation` to read the current score without writing.
+    pub fn calculate_reputation(
+        env: Env,
+        caller: Address,
+        entity_id: u64,
+    ) -> Result<ReputationScore, Error> {
+        Self::require_admin_auth(&env, &caller)?;
+        Self::require_not_paused(&env)?;
         let input_key = DataKey::Input(entity_id);
         let input: ReputationInput = env
             .storage()
@@ -869,10 +997,54 @@ impl ReputationContract {
         env.storage()
             .persistent()
             .extend_ttl(&input_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
+        Ok(Self::store_score(&env, entity_id, &input))
+    }
 
+    /// Compute the reputation score for `entity_id` as of the current ledger
+    /// time without persisting anything. Permissionless and available while
+    /// paused.
+    pub fn get_reputation(env: Env, entity_id: u64) -> Result<ReputationScore, Error> {
+        let input: ReputationInput = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Input(entity_id))
+            .ok_or(Error::EntityNotFound)?;
+        Ok(Self::compute_score(&env, &input))
+    }
+
+    /// Persist the score computed from `input` and emit `ReputationUpdated`.
+    /// Callers are responsible for authorization and the pause check.
+    fn store_score(env: &Env, entity_id: u64, input: &ReputationInput) -> ReputationScore {
+        let result = Self::compute_score(env, input);
+
+        let score_key = DataKey::Score(entity_id);
+        env.storage().persistent().set(&score_key, &result);
+        env.storage()
+            .persistent()
+            .extend_ttl(&score_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
+
+        ReputationUpdated {
+            entity_id,
+            score: result.score,
+        }
+        .publish(env);
+
+        result
+    }
+
+    /// Score breakdown (all values ×100):
+    ///
+    /// 1. **Weighted rating** (40%): recency-weighted average of rating events,
+    ///    normalised to 0–100.
+    /// 2. **Completion rate** (30%): `completed / assigned × 100`.
+    /// 3. **Response time** (20%): faster average → higher score (capped at 1 h).
+    /// 4. **Consistency bonus** (10%): low std-dev of ratings → bonus.
+    /// 5. **Fraud penalty** (10%): deducted per confirmed fraud flag.
+    /// 6. **Decay**: inactivity reduces score by 1 pt per 30-day period (max 20 pt).
+    fn compute_score(env: &Env, input: &ReputationInput) -> ReputationScore {
         let now = env.ledger().timestamp();
-        let scale = Self::rating_scale(&env);
-        let decay = Self::decay_config(&env);
+        let scale = Self::rating_scale(env);
+        let decay = Self::decay_config(env);
 
         // 1. Recency-weighted rating component
         let rating_component =
@@ -911,7 +1083,7 @@ impl ReputationContract {
         let decay_applied = Self::decay_penalty(input.last_active_at, now, &decay);
         let final_score = (after_penalties - decay_applied).clamp(MIN_SCORE, MAX_SCORE);
 
-        let result = ReputationScore {
+        ReputationScore {
             score: final_score,
             rating_component,
             completion_component,
@@ -920,21 +1092,7 @@ impl ReputationContract {
             fraud_penalty,
             decay_applied,
             penalty_points,
-        };
-
-        let score_key = DataKey::Score(entity_id);
-        env.storage().persistent().set(&score_key, &result);
-        env.storage()
-            .persistent()
-            .extend_ttl(&score_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
-
-        ReputationUpdated {
-            entity_id,
-            score: final_score,
         }
-        .publish(&env);
-
-        Ok(result)
     }
 
     // ── Read ───────────────────────────────────────────────────────────────────
@@ -961,6 +1119,17 @@ impl ReputationContract {
                 .extend_ttl(&input_key, INPUT_TTL_LEDGERS, INPUT_TTL_LEDGERS);
         }
         result
+    }
+
+    /// Return a single penalty record, including resolved and overturned ones.
+    pub fn get_penalty(env: Env, entity_id: u64, penalty_id: u32) -> Result<PenaltyRecord, Error> {
+        let input: ReputationInput = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Input(entity_id))
+            .ok_or(Error::EntityNotFound)?;
+        let idx = Self::find_penalty(&input.penalties, penalty_id)?;
+        Ok(input.penalties.get(idx).unwrap())
     }
 
     // ── Algorithm helpers (pure, no storage) ──────────────────────────────────
@@ -1106,7 +1275,7 @@ impl ReputationContract {
 
         for i in 0..penalties.len() {
             let p = penalties.get(i).unwrap();
-            if p.is_resolved {
+            if p.status != PenaltyStatus::Active {
                 continue;
             }
 

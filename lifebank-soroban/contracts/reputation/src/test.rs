@@ -154,7 +154,7 @@ fn test_all_five_star_ratings_give_max_rating_component() {
     }
 
     let score = c.get_score(&ENTITY).unwrap();
-    assert_eq!(score.rating_component, 100_00);
+    assert_eq!(score.rating_component, 10_000);
 }
 
 #[test]
@@ -229,7 +229,7 @@ fn test_old_ratings_get_half_weight() {
 
     let score = c.get_score(&ENTITY).unwrap();
     // Both old → weight 1 each; avg = 500; normalised = 100_00
-    assert_eq!(score.rating_component, 100_00);
+    assert_eq!(score.rating_component, 10_000);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn test_perfect_completion_rate() {
     }
 
     let score = c.get_score(&ENTITY).unwrap();
-    assert_eq!(score.completion_component, 100_00);
+    assert_eq!(score.completion_component, 10_000);
 }
 
 #[test]
@@ -326,7 +326,7 @@ fn test_fast_response_gives_max_score() {
     c.record_assignment(&admin, &ENTITY, &true, &180, &1000);
 
     let score = c.get_score(&ENTITY).unwrap();
-    assert_eq!(score.response_component, 100_00);
+    assert_eq!(score.response_component, 10_000);
 }
 
 #[test]
@@ -517,7 +517,7 @@ fn test_decay_increases_with_inactivity() {
     // Now 60 days later → 2 decay periods → 2 points decay
     let now = 60 * DAY;
     env.ledger().with_mut(|l| l.timestamp = now);
-    c.calculate_reputation(&ENTITY);
+    c.calculate_reputation(&admin, &ENTITY);
 
     let score = c.get_score(&ENTITY).unwrap();
     assert_eq!(score.decay_applied, 2 * 100); // 2 points ×100
@@ -536,7 +536,7 @@ fn test_decay_is_capped_at_max() {
     // 3 years of inactivity — decay should cap at MAX_DECAY
     let now = 3 * 365 * DAY;
     env.ledger().with_mut(|l| l.timestamp = now);
-    c.calculate_reputation(&ENTITY);
+    c.calculate_reputation(&admin, &ENTITY);
 
     let score = c.get_score(&ENTITY).unwrap();
     assert_eq!(score.decay_applied, MAX_DECAY);
@@ -582,7 +582,7 @@ fn test_score_never_goes_below_zero() {
     // Add massive decay
     let now = 3 * 365 * DAY;
     env.ledger().with_mut(|l| l.timestamp = now);
-    c.calculate_reputation(&ENTITY);
+    c.calculate_reputation(&admin, &ENTITY);
 
     let score = c.get_score(&ENTITY).unwrap();
     assert!(score.score >= MIN_SCORE);
@@ -715,10 +715,9 @@ fn test_admin_initialization() {
     let cid = env.register(ReputationContract, ());
     let c = client(&env, &cid);
 
-    c.init(&admin);
-    // Try to init again should panic
-    let result = env.as_contract(&cid, || c.try_init(&admin));
-    assert!(result.is_err());
+    c.initialize(&admin);
+    // A second initialization returns a typed error instead of trapping.
+    assert_eq!(c.try_initialize(&admin), Err(Ok(Error::AlreadyInitialized)));
 }
 
 #[test]
@@ -728,7 +727,7 @@ fn test_apply_penalty_requires_admin() {
     let admin = Address::generate(&env);
     let _not_admin = Address::generate(&env);
 
-    c.init(&admin);
+    c.initialize(&admin);
     env.ledger().with_mut(|l| l.timestamp = 1000);
 
     // Seed entity
@@ -745,7 +744,7 @@ fn test_penalty_system_impacts_score() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
 
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.timestamp = 1000);
@@ -764,7 +763,7 @@ fn test_time_based_penalty_recovery() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
 
     env.mock_all_auths();
     let now = 1000u64;
@@ -779,7 +778,7 @@ fn test_time_based_penalty_recovery() {
     let forty_days = 40 * DAY;
     env.ledger().with_mut(|l| l.timestamp = now + forty_days);
 
-    let score2 = c.calculate_reputation(&ENTITY);
+    let score2 = c.calculate_reputation(&admin, &ENTITY);
     assert_eq!(score2.penalty_points, PENALTY_SERIOUS / 2);
 }
 
@@ -788,7 +787,7 @@ fn test_penalty_expiry() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
 
     env.mock_all_auths();
     let now = 1000u64;
@@ -802,7 +801,7 @@ fn test_penalty_expiry() {
     env.ledger()
         .with_mut(|l| l.timestamp = now + sixty_five_days);
 
-    let score = c.calculate_reputation(&ENTITY);
+    let score = c.calculate_reputation(&admin, &ENTITY);
     assert_eq!(score.penalty_points, 0);
 }
 
@@ -811,7 +810,7 @@ fn test_appeals_system() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
 
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.timestamp = 1000);
@@ -819,7 +818,7 @@ fn test_appeals_system() {
 
     c.apply_penalty(&ENTITY, &ViolationType::Medium);
 
-    // Appeal the penalty (ID 0) — requires admin signature
+    // Appeal the penalty (ID 0) — the admin may appeal on the entity's behalf
     c.appeal_penalty(&admin, &ENTITY, &0);
 
     let input = c.get_input(&ENTITY).unwrap();
@@ -839,7 +838,7 @@ fn test_appeal_penalty_requires_admin_auth() {
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
     let unauthorized = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
 
     env.ledger().with_mut(|l| l.timestamp = 1000);
     c.submit_rating(&admin, &ENTITY, &5, &1000);
@@ -861,7 +860,7 @@ fn test_resolve_penalty_marks_as_resolved() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
 
     env.mock_all_auths();
     env.ledger().with_mut(|l| l.timestamp = 1000);
@@ -876,7 +875,10 @@ fn test_resolve_penalty_marks_as_resolved() {
     assert_eq!(score.penalty_points, 0);
 
     let input = c.get_input(&ENTITY).unwrap();
-    assert!(input.penalties.get(0).unwrap().is_resolved);
+    assert_eq!(
+        input.penalties.get(0).unwrap().status,
+        PenaltyStatus::Resolved
+    );
 }
 
 // ── Circuit breaker tests ─────────────────────────────────────────────────────
@@ -1127,7 +1129,7 @@ fn test_resolve_penalty_blocked_when_paused() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
     env.ledger().with_mut(|l| l.timestamp = 1000);
     c.submit_rating(&admin, &ENTITY, &5, &1000);
     c.apply_penalty(&ENTITY, &ViolationType::Medium);
@@ -1137,7 +1139,7 @@ fn test_resolve_penalty_blocked_when_paused() {
         c.try_resolve_penalty(&ENTITY, &0, &true),
         Err(Ok(Error::ContractPaused))
     );
-    assert_eq!(c.get_input(&ENTITY).unwrap().penalties.len(), 1);
+    assert_eq!(c.get_penalty(&ENTITY, &0).status, PenaltyStatus::Active);
 }
 
 /// #1462: an appeal changes the score — the appealed penalty counts at half
@@ -1147,7 +1149,7 @@ fn test_appealed_penalty_counts_at_half_weight() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
     env.ledger().with_mut(|l| l.timestamp = 1000);
     c.submit_rating(&admin, &ENTITY, &5, &1000);
 
@@ -1155,7 +1157,7 @@ fn test_appealed_penalty_counts_at_half_weight() {
     assert_eq!(before.penalty_points, PENALTY_SERIOUS);
 
     c.appeal_penalty(&admin, &ENTITY, &0);
-    let after = c.calculate_reputation(&ENTITY);
+    let after = c.calculate_reputation(&admin, &ENTITY);
     assert_eq!(after.penalty_points, PENALTY_SERIOUS / 2);
     assert!(after.score > before.score);
 }
@@ -1166,7 +1168,7 @@ fn test_scoring_uses_stored_configs() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
     env.ledger().with_mut(|l| l.timestamp = 1000);
 
     // Rating scale: 10 is rejected by default, accepted on a 1–10 scale, and
@@ -1195,7 +1197,7 @@ fn test_scoring_uses_stored_configs() {
         },
     );
     env.ledger().with_mut(|l| l.timestamp = 1000 + 7 * DAY);
-    assert_eq!(c.calculate_reputation(&ENTITY).decay_applied, 5_00);
+    assert_eq!(c.calculate_reputation(&admin, &ENTITY).decay_applied, 5_00);
 }
 
 #[test]
@@ -1203,7 +1205,7 @@ fn test_config_setters_validate_and_require_admin() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
     let other = Address::generate(&env);
 
     let scale = RatingScaleConfig {
@@ -1242,10 +1244,251 @@ fn test_update_from_event_records_assignment() {
     let (env, cid) = setup();
     let c = client(&env, &cid);
     let admin = Address::generate(&env);
-    c.init(&admin);
+    c.initialize(&admin);
     env.ledger().with_mut(|l| l.timestamp = 1000);
 
-    c.update_from_event(&admin, &0u32, &ENTITY, &true, &60u64, &1000u64);
+    c.update_from_event(
+        &admin,
+        &BytesN::from_array(&env, &[1u8; 32]),
+        &0u32,
+        &ENTITY,
+        &true,
+        &60u64,
+        &1000u64,
+    );
     let input = c.get_input(&ENTITY).unwrap();
     assert_eq!(input.total_completed, 1);
+}
+
+// ── #1995: calculate_reputation is admin-gated, pause-aware; reads are pure ──
+
+#[test]
+fn test_calculate_reputation_while_paused_does_not_write() {
+    let (env, cid) = setup();
+    let c = client(&env, &cid);
+    let admin = Address::generate(&env);
+    c.initialize(&admin);
+    c.submit_rating(&admin, &ENTITY, &5, &0);
+    let stored = c.get_score(&ENTITY).unwrap();
+    assert_eq!(stored.decay_applied, 0);
+
+    // Enough inactivity that a recalculation would change the stored score.
+    env.ledger().with_mut(|l| l.timestamp = 60 * DAY);
+    c.pause(&admin);
+
+    assert_eq!(
+        c.try_calculate_reputation(&admin, &ENTITY),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(c.get_score(&ENTITY).unwrap(), stored);
+
+    c.unpause(&admin);
+    assert_eq!(
+        c.calculate_reputation(&admin, &ENTITY).decay_applied,
+        2 * 100
+    );
+}
+
+#[test]
+fn test_calculate_reputation_requires_admin() {
+    let (env, cid) = setup();
+    let c = client(&env, &cid);
+    let admin = Address::generate(&env);
+    let other = Address::generate(&env);
+    c.initialize(&admin);
+    c.submit_rating(&admin, &ENTITY, &5, &0);
+    let stored = c.get_score(&ENTITY).unwrap();
+
+    env.ledger().with_mut(|l| l.timestamp = 60 * DAY);
+    assert_eq!(
+        c.try_calculate_reputation(&other, &ENTITY),
+        Err(Ok(Error::NotAuthorized))
+    );
+    // Unknown entities cannot be used to create storage either.
+    assert_eq!(
+        c.try_calculate_reputation(&other, &999u64),
+        Err(Ok(Error::NotAuthorized))
+    );
+    assert_eq!(c.get_score(&ENTITY).unwrap(), stored);
+}
+
+#[test]
+fn test_get_reputation_does_not_persist_state() {
+    let (env, cid) = setup();
+    let c = client(&env, &cid);
+    let admin = Address::generate(&env);
+    c.initialize(&admin);
+    c.submit_rating(&admin, &ENTITY, &5, &0);
+    let stored = c.get_score(&ENTITY).unwrap();
+
+    env.ledger().with_mut(|l| l.timestamp = 60 * DAY);
+    c.pause(&admin);
+
+    // The view reflects accrued decay and works while paused...
+    let live = c.get_reputation(&ENTITY);
+    assert_eq!(live.decay_applied, 2 * 100);
+    assert!(env.events().all().is_empty());
+    // ...but nothing is written.
+    assert_eq!(c.get_score(&ENTITY).unwrap(), stored);
+    assert!(c.get_score(&2u64).is_none());
+    assert_eq!(c.try_get_reputation(&2u64), Err(Ok(Error::EntityNotFound)));
+    assert!(c.get_score(&2u64).is_none());
+}
+
+// ── #1996: update_from_event is idempotent per event_id ────────────────────
+
+#[test]
+fn test_update_from_event_replay_changes_score_once() {
+    let (env, cid) = setup();
+    let c = client(&env, &cid);
+    let admin = Address::generate(&env);
+    c.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1000);
+
+    let event_id = BytesN::from_array(&env, &[7u8; 32]);
+    let first = c.update_from_event(&admin, &event_id, &0u32, &ENTITY, &true, &60u64, &1000u64);
+
+    assert_eq!(
+        c.try_update_from_event(&admin, &event_id, &0u32, &ENTITY, &true, &60u64, &1000u64),
+        Err(Ok(Error::EventAlreadyProcessed))
+    );
+    // Replaying under a different kind is still the same event.
+    assert_eq!(
+        c.try_update_from_event(&admin, &event_id, &2u32, &ENTITY, &false, &0u64, &1000u64),
+        Err(Ok(Error::EventAlreadyProcessed))
+    );
+
+    let input = c.get_input(&ENTITY).unwrap();
+    assert_eq!(input.total_assigned, 1);
+    assert_eq!(input.total_completed, 1);
+    assert_eq!(input.fraud_flags, 0);
+    assert_eq!(c.get_score(&ENTITY).unwrap(), first);
+
+    // A distinct event id is applied normally.
+    let other_id = BytesN::from_array(&env, &[8u8; 32]);
+    c.update_from_event(&admin, &other_id, &0u32, &ENTITY, &true, &60u64, &1000u64);
+    assert_eq!(c.get_input(&ENTITY).unwrap().total_assigned, 2);
+}
+
+#[test]
+fn test_update_from_event_failed_event_is_not_marked_processed() {
+    let (env, cid) = setup();
+    let c = client(&env, &cid);
+    let admin = Address::generate(&env);
+    c.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1000);
+
+    let event_id = BytesN::from_array(&env, &[9u8; 32]);
+    assert_eq!(
+        c.try_update_from_event(&admin, &event_id, &99u32, &ENTITY, &true, &60u64, &1000u64),
+        Err(Ok(Error::InvalidInput))
+    );
+    // The corrected event can be submitted under the same id.
+    c.update_from_event(&admin, &event_id, &0u32, &ENTITY, &true, &60u64, &1000u64);
+    assert_eq!(c.get_input(&ENTITY).unwrap().total_assigned, 1);
+}
+
+// ── #1997: penalty lifecycle ───────────────────────────────────────────────
+
+fn last_call_emitted(env: &Env, contract: &Address, t0: &str, t1: &str) -> bool {
+    use soroban_sdk::{Symbol, TryFromVal};
+    let t0 = Symbol::new(env, t0);
+    let t1 = Symbol::new(env, t1);
+    env.events().all().iter().any(|(addr, topics, _)| {
+        addr == *contract
+            && topics.len() == 2
+            && Symbol::try_from_val(env, &topics.get(0).unwrap()) == Ok(t0.clone())
+            && Symbol::try_from_val(env, &topics.get(1).unwrap()) == Ok(t1.clone())
+    })
+}
+
+#[test]
+fn test_entity_owner_can_appeal_penalty() {
+    let (env, cid) = setup();
+    let c = client(&env, &cid);
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let stranger = Address::generate(&env);
+    c.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1000);
+    c.submit_rating(&admin, &ENTITY, &5, &1000);
+    c.apply_penalty(&ENTITY, &ViolationType::Medium);
+
+    // Before an owner is registered only the admin may appeal.
+    assert_eq!(
+        c.try_appeal_penalty(&owner, &ENTITY, &0),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    c.set_entity_owner(&admin, &ENTITY, &owner);
+    assert_eq!(c.get_entity_owner(&ENTITY), Some(owner.clone()));
+    assert_eq!(
+        c.try_set_entity_owner(&stranger, &ENTITY, &stranger),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    assert_eq!(
+        c.try_appeal_penalty(&stranger, &ENTITY, &0),
+        Err(Ok(Error::NotAuthorized))
+    );
+    c.appeal_penalty(&owner, &ENTITY, &0);
+    // The owner's own signature is what authorized the appeal.
+    assert_eq!(env.auths()[0].0, owner);
+    assert!(c.get_penalty(&ENTITY, &0).is_appealed);
+}
+
+#[test]
+fn test_overturned_penalty_remains_queryable() {
+    let (env, cid) = setup();
+    let c = client(&env, &cid);
+    let admin = Address::generate(&env);
+    c.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1000);
+    c.submit_rating(&admin, &ENTITY, &5, &1000);
+    c.apply_penalty(&ENTITY, &ViolationType::Serious);
+    c.appeal_penalty(&admin, &ENTITY, &0);
+
+    let score = c.resolve_penalty(&ENTITY, &0, &true);
+    assert_eq!(score.penalty_points, 0);
+
+    let p = c.get_penalty(&ENTITY, &0);
+    assert_eq!(p.status, PenaltyStatus::Overturned);
+    assert_eq!(p.violation_type, ViolationType::Serious);
+    assert!(p.is_appealed);
+    assert_eq!(c.get_input(&ENTITY).unwrap().penalties.len(), 1);
+
+    // A closed penalty cannot be appealed or resolved again.
+    assert_eq!(
+        c.try_appeal_penalty(&admin, &ENTITY, &0),
+        Err(Ok(Error::PenaltyNotActive))
+    );
+    assert_eq!(
+        c.try_resolve_penalty(&ENTITY, &0, &false),
+        Err(Ok(Error::PenaltyNotActive))
+    );
+    assert_eq!(
+        c.try_get_penalty(&ENTITY, &42),
+        Err(Ok(Error::PenaltyNotFound))
+    );
+}
+
+#[test]
+fn test_penalty_lifecycle_emits_events() {
+    let (env, cid) = setup();
+    let c = client(&env, &cid);
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    c.initialize(&admin);
+    env.ledger().with_mut(|l| l.timestamp = 1000);
+    c.submit_rating(&admin, &ENTITY, &5, &1000);
+    c.set_entity_owner(&admin, &ENTITY, &owner);
+
+    c.apply_penalty(&ENTITY, &ViolationType::Minor);
+    assert!(last_call_emitted(&env, &cid, "penalty", "applied"));
+
+    c.appeal_penalty(&owner, &ENTITY, &0);
+    assert!(last_call_emitted(&env, &cid, "penalty", "appealed"));
+
+    c.resolve_penalty(&ENTITY, &0, &false);
+    assert!(last_call_emitted(&env, &cid, "penalty", "resolved"));
 }
