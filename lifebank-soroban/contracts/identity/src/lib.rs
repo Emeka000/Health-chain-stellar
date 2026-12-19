@@ -620,7 +620,7 @@ impl IdentityContract {
     ) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
 
         env.deployer().update_current_contract_wasm(new_wasm_hash.clone());
 
@@ -634,7 +634,7 @@ impl IdentityContract {
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
 
         env.storage()
             .instance()
@@ -697,7 +697,7 @@ impl IdentityContract {
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
         Ok(())
     }
@@ -706,7 +706,7 @@ impl IdentityContract {
     pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
         Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &false);
         Ok(())
     }
@@ -1083,6 +1083,19 @@ impl IdentityContract {
     /// Require that an address has a given role, return Unauthorized error if not
     fn require_role(env: &Env, account: &Address, role: Role) -> Result<(), Error> {
         if Self::has_role_internal(env.clone(), account.clone(), role) {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+
+    fn require_primary_admin(env: &Env, account: &Address) -> Result<(), Error> {
+        let primary_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::Unauthorized)?;
+        if &primary_admin == account {
             Ok(())
         } else {
             Err(Error::Unauthorized)
