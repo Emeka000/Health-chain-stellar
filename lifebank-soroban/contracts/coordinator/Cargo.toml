@@ -17,3 +17,4 @@ request-contract  = { path = "../requests" }
 inventory-contract = { path = "../inventory" }
 payment-contract  = { path = "../payments" }
 delivery-contract = { path = "../delivery" }
+temperature-contract = { path = "../temperature" }

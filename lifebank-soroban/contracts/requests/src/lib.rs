@@ -739,7 +739,7 @@ impl RequestContract {
                 Self::ensure_non_empty_reason(&reason)?;
                 failed_rider = storage::get_request_rider(&env, request_id);
                 released_reservation =
-                    Self::compromise_reservation_if_present(&env, &mut request, &reason)?;
+                    Self::compromise_reservation_if_present(env, request, &reason)?;
                 storage::clear_request_rider(&env, request_id);
             }
             RequestStatus::Rejected => {

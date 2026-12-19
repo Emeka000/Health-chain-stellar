@@ -30,4 +30,10 @@ pub enum ContractError {
     PaymentUnitMismatch = 615,
     /// Cross-contract call to inventory failed
     InventoryCallFailed = 616,
+    UnitNotCompromised = 617,
+    UnitAlreadyQuarantined = 618,
+    ResetReasonRequired = 619,
+    ReadingIndexIncomplete = 620,
+    ReadingLimitReached = 621,
+    ThresholdAlreadySet = 622,
 }

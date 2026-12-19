@@ -68,12 +68,12 @@ pub struct Unpaused {
 #[contractclient(name = "InventoryContractClient")]
 pub trait InventoryContractInterface {
     fn get_blood_unit(env: Env, blood_unit_id: u64) -> BloodUnit;
-    fn get_available_units_by_blood_type_page(
+    fn get_available_by_blood_type_page(
         env: Env,
         blood_type: BloodType,
         page: u32,
     ) -> Vec<u64>;
-    fn get_available_blood_type_page_count(env: Env, blood_type: BloodType) -> u32;
+    fn available_blood_type_page_count(env: Env, blood_type: BloodType) -> u32;
 }
 
 /// Minimal interface we need from the requests contract.
@@ -339,7 +339,7 @@ impl MatchingContract {
             }
             let bt = compatible_types.get(i).unwrap();
             let last_page = inv_client
-                .try_get_available_blood_type_page_count(&bt)
+                .try_available_blood_type_page_count(&bt)
                 .unwrap_or(Ok(0))
                 .unwrap_or(0);
 
@@ -348,7 +348,7 @@ impl MatchingContract {
                     break;
                 }
                 let unit_ids = inv_client
-                    .try_get_available_units_by_blood_type_page(&bt, &page)
+                    .try_get_available_by_blood_type_page(&bt, &page)
                     .unwrap_or(Ok(Vec::new(env)))
                     .unwrap_or(Vec::new(env));
 

@@ -3,7 +3,7 @@ use crate::types::{BloodStatus, BloodType, BloodUnit, Role};
 use crate::{ContractError, InventoryContract, InventoryContractClient};
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger},
-    contract, contractimpl, contracttype, vec, Address, Env, IntoVal, Map, String, Symbol, TryFromVal,
+    contract, contractimpl, contracttype, vec, Address, Env, Map, String, Symbol, TryFromVal,
 };
 
 /// Standard shelf life used by register_blood (35 days in seconds).
@@ -153,10 +153,10 @@ fn test_matching_input_cost_is_independent_of_historical_units() {
     // Matching uses this page-count + page lookup instead of the full type index.
     env.cost_estimate().budget().reset_default();
     assert_eq!(
-        client.get_available_blood_type_page_count(&BloodType::APositive),
+        client.available_blood_type_page_count(&BloodType::APositive),
         0
     );
-    let available = client.get_available_units_by_blood_type_page(&BloodType::APositive, &0);
+    let available = client.get_available_by_blood_type_page(&BloodType::APositive, &0);
     let memory_read_entries = env.cost_estimate().resources().memory_read_entries;
 
     assert_eq!(available.len(), 1);
@@ -181,13 +181,13 @@ fn test_available_index_removes_reserved_units_and_readds_released_units() {
     let reservation_id = client.reserve_blood(&bank, &bank, &vec![&env, unit_id], &42, &3600);
     assert_eq!(
         client
-            .get_available_units_by_blood_type_page(&BloodType::APositive, &0)
+            .get_available_by_blood_type_page(&BloodType::APositive, &0)
             .len(),
         0
     );
 
     client.release_reservation(&bank, &reservation_id);
-    let available = client.get_available_units_by_blood_type_page(&BloodType::APositive, &0);
+    let available = client.get_available_by_blood_type_page(&BloodType::APositive, &0);
     assert_eq!(available.len(), 1);
     assert_eq!(available.get(0).unwrap(), unit_id);
 }
@@ -206,7 +206,7 @@ fn test_temperature_contract_compromises_available_inventory_unit() {
     );
     client.set_temperature_contract(&bank, &temperature_contract);
 
-    client.mark_compromised_from_temperature(&temperature_contract, &unit_id);
+    client.mark_temperature_compromised(&temperature_contract, &unit_id);
 
     assert_eq!(
         client.get_blood_unit(&unit_id).status,
@@ -214,7 +214,7 @@ fn test_temperature_contract_compromises_available_inventory_unit() {
     );
     assert_eq!(
         client
-            .get_available_units_by_blood_type_page(&BloodType::APositive, &0)
+            .get_available_by_blood_type_page(&BloodType::APositive, &0)
             .len(),
         0
     );
@@ -244,14 +244,14 @@ fn test_assign_delivery_requires_expected_roles_and_emits_event() {
     let (event_contract, topics, data) = events.last().unwrap();
     assert_eq!(event_contract, contract_id);
     assert_eq!(
-        topics.get(0).unwrap(),
-        Symbol::new(&env, "delivery_assigned").into_val(&env)
+        Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap(),
+        Symbol::new(&env, "delivery_assigned")
     );
     let payload = soroban_sdk::Vec::<soroban_sdk::Val>::try_from_val(&env, &data).unwrap();
     assert_eq!(payload.len(), 3);
-    assert_eq!(payload.get(0).unwrap(), unit_id.into_val(&env));
-    assert_eq!(payload.get(1).unwrap(), rider.into_val(&env));
-    assert_eq!(payload.get(2).unwrap(), hospital.into_val(&env));
+    assert_eq!(u64::try_from_val(&env, &payload.get(0).unwrap()).unwrap(), unit_id);
+    assert_eq!(Address::try_from_val(&env, &payload.get(1).unwrap()).unwrap(), rider);
+    assert_eq!(Address::try_from_val(&env, &payload.get(2).unwrap()).unwrap(), hospital);
 }
 
 #[test]

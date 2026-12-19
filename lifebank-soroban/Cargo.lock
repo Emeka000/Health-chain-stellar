@@ -295,6 +295,7 @@ dependencies = [
  "payment-contract",
  "request-contract",
  "soroban-sdk",
+ "temperature-contract",
 ]
 
 [[package]]
