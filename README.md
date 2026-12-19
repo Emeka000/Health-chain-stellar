@@ -114,3 +114,6 @@ For contract deployment, full environment variable reference, and contributor gu
 
 <!-- handsoff-issue-1947 -->
 - #1947: [lifebank/inventory] Crate does not compile: missing DataKey::CoordinatorContractId, and a 38-char function name exceeds the 32-char Soroban limit
+
+<!-- handsoff-issue-1950 -->
+- #1950: [lifebank] Orphaned test files are never compiled: delivery/test.rs, temperature/test.rs, payments/test_two_party_confirmation.rs
