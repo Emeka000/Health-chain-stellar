@@ -114,3 +114,6 @@ For contract deployment, full environment variable reference, and contributor gu
 
 <!-- handsoff-issue-1955 -->
 - #1955: [lifebank/coordinator] Coordinator calls admin-signed requests/inventory entrypoints and never drives the request lifecycle
+
+<!-- handsoff-issue-1956 -->
+- #1956: [lifebank/coordinator] allocate_units reserves before approving, which deadlocks with inventory's is_request_approved check
