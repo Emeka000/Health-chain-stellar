@@ -4,25 +4,11 @@ use crate::{
     RequestStatus, Urgency,
 };
 use soroban_sdk::{
-    contract, contractimpl,
     testutils::{Address as _, Events as _, Ledger as _},
     Address, Env, String,
 };
 
-/// Minimal inventory mock so cross-contract release calls don't panic.
-#[contract]
-struct MockInventory;
-
-#[contractimpl]
-impl MockInventory {
-    pub fn release_reservation(_env: Env, _caller: Address, _reservation_id: u64) {}
-    pub fn release_reservation_by_contract(
-        _env: Env,
-        _authorized_contract: Address,
-        _reservation_id: u64,
-    ) {
-    }
-}
+use crate::test_utils::{seed_reservation, MockInventory};
 
 fn create_uninitialized_contract<'a>() -> (Env, RequestContractClient<'a>, Address) {
     let env = Env::default();
@@ -143,6 +129,32 @@ fn test_create_request_success() {
     assert_eq!(request.status, RequestStatus::Pending);
     assert_eq!(request.fulfilled_quantity_ml, 0);
     assert_eq!(request.assigned_units.len(), 0);
+}
+
+#[test]
+fn test_is_request_approved_checks_existence_and_status() {
+    let (env, client, _contract_id, admin, _inventory_contract) = create_initialized_contract();
+    let hospital = authorize_hospital(&env, &client);
+    env.ledger().set_timestamp(1_000);
+
+    assert!(!client.is_request_approved(&999));
+    let request_id = client.create_request(
+        &hospital,
+        &BloodType::APositive,
+        &BloodComponent::WholeBlood,
+        &450u32,
+        &Urgency::Urgent,
+        &1_600u64,
+    );
+    assert!(!client.is_request_approved(&request_id));
+
+    client.update_request_status(
+        &admin,
+        &request_id,
+        &RequestStatus::Approved,
+        &String::from_str(&env, "Approved for reservation"),
+    );
+    assert!(client.is_request_approved(&request_id));
 }
 
 #[test]
@@ -365,10 +377,11 @@ fn test_request_history_captures_transition_rationale() {
         &150u32,
         &String::from_str(&env, "Initial transport completed"),
     );
-    client.cancel_request(
-        &hospital,
+    client.partial_fulfill_request(
+        &admin,
         &request_id,
-        &String::from_str(&env, "Hospital no longer needs remaining units"),
+        &250u32,
+        &String::from_str(&env, "Final transport completed"),
     );
 
     let history = client.get_request_history(&request_id);
@@ -389,12 +402,118 @@ fn test_request_history_captures_transition_rationale() {
         String::from_str(&env, "Initial transport completed")
     );
 
-    let cancelled = history.get(3).unwrap();
-    assert_eq!(cancelled.new_status, RequestStatus::Cancelled);
+    let fulfilled = history.get(3).unwrap();
+    assert_eq!(fulfilled.new_status, RequestStatus::Fulfilled);
+    assert_eq!(fulfilled.fulfilled_delta_ml, 250);
     assert_eq!(
-        cancelled.reason,
-        String::from_str(&env, "Hospital no longer needs remaining units")
+        fulfilled.reason,
+        String::from_str(&env, "Final transport completed")
     );
+}
+
+#[test]
+fn test_authorize_hospital_emits_event() {
+    let (env, client, _contract_id, _admin, _inventory_contract) = create_initialized_contract();
+    let hospital = Address::generate(&env);
+
+    client.authorize_hospital(&hospital);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    assert_eq!(last.0, client.address);
+}
+
+#[test]
+fn test_revoke_hospital_emits_event() {
+    let (env, client, _contract_id, _admin, _inventory_contract) = create_initialized_contract();
+    let hospital = Address::generate(&env);
+    client.authorize_hospital(&hospital);
+
+    client.revoke_hospital(&hospital);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    assert_eq!(last.0, client.address);
+}
+
+#[test]
+fn test_authorize_blood_bank_emits_event() {
+    let (env, client, _contract_id, _admin, _inventory_contract) = create_initialized_contract();
+    let blood_bank = Address::generate(&env);
+
+    client.authorize_blood_bank(&blood_bank);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    assert_eq!(last.0, client.address);
+}
+
+#[test]
+fn test_revoke_blood_bank_emits_event() {
+    let (env, client, _contract_id, _admin, _inventory_contract) = create_initialized_contract();
+    let blood_bank = Address::generate(&env);
+    client.authorize_blood_bank(&blood_bank);
+
+    client.revoke_blood_bank(&blood_bank);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    assert_eq!(last.0, client.address);
+}
+
+#[test]
+fn test_authorize_rider_emits_event() {
+    let (env, client, _contract_id, _admin, _inventory_contract) = create_initialized_contract();
+    let rider = Address::generate(&env);
+
+    client.authorize_rider(&rider);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    assert_eq!(last.0, client.address);
+}
+
+#[test]
+fn test_revoke_rider_emits_event() {
+    let (env, client, _contract_id, _admin, _inventory_contract) = create_initialized_contract();
+    let rider = Address::generate(&env);
+    client.authorize_rider(&rider);
+
+    client.revoke_rider(&rider);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    assert_eq!(last.0, client.address);
+}
+
+#[test]
+fn test_assign_rider_emits_event() {
+    let (env, client, _contract_id, admin, _inventory_contract) = create_initialized_contract();
+    let hospital = authorize_hospital(&env, &client);
+    let rider = Address::generate(&env);
+    client.authorize_rider(&rider);
+    env.ledger().set_timestamp(9_000);
+    let request_id = client.create_request(
+        &hospital,
+        &BloodType::APositive,
+        &BloodComponent::RedCells,
+        &300u32,
+        &Urgency::Urgent,
+        &9_500u64,
+    );
+
+    // assign_rider only accepts Approved requests.
+    client.update_request_status(
+        &admin,
+        &request_id,
+        &RequestStatus::Approved,
+        &String::from_str(&env, "Approved"),
+    );
+    client.assign_rider(&admin, &request_id, &rider);
+
+    let events = env.events().all();
+    let last = events.last().unwrap();
+    assert_eq!(last.0, client.address);
 }
 
 #[test]
@@ -419,6 +538,13 @@ fn test_cancel_request_with_reservation_id() {
     );
 
     let reservation_id = 42u64;
+    seed_reservation(
+        &env,
+        &client,
+        reservation_id,
+        request_id,
+        &Address::generate(&env),
+    );
     client.set_reservation_id(&admin, &request_id, &reservation_id);
 
     client.cancel_request(

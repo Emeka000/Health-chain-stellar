@@ -1,4 +1,4 @@
-use crate::types::{BloodStatus, BloodUnit, DataKey, StatusChangeHistory};
+use crate::types::{BloodStatus, BloodType, BloodUnit, DataKey, StatusChangeHistory};
 use soroban_sdk::{Address, Env, String, Vec};
 
 pub const SECONDS_PER_DAY: u64 = 86400;
@@ -27,10 +27,25 @@ pub const LEDGER_CLOSE_SECS: u64 = 5;
 /// a few ledgers after creation and is readable in the same ledger batch.
 pub const RESERVATION_TTL_MIN_LEDGERS: u32 = 60; // ~5 minutes
 
+/// Grace period (ledgers) a reservation stays in storage after its expiry, so
+/// `expire_reservation` can return its units to `Available`. ~30 days.
+pub const RESERVATION_EXPIRY_GRACE_LEDGERS: u32 = 518_400;
+
 pub fn extend_instance_ttl(env: &Env) {
     env.storage()
         .instance()
         .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Extend a persistent index/history entry when it exists. Full-scan reads call
+/// this so pages that are never written again stay live while still being read.
+/// Skips missing keys because `extend_ttl` traps on an absent entry.
+pub fn extend_page_ttl(env: &Env, key: &DataKey) {
+    if env.storage().persistent().has(key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
 }
 
 /// Maximum history entries per storage page. Keeps each page small so
@@ -63,9 +78,9 @@ pub fn set_admin(env: &Env, admin: &Address) {
 // ── Authorization ──────────────────────────────────────────────────────────────
 
 pub fn is_authorized_bank(env: &Env, bank: &Address) -> bool {
-    env.storage()
-        .persistent()
-        .has(&DataKey::AuthorizedBank(bank.clone()))
+    let key = DataKey::AuthorizedBank(bank.clone());
+    extend_page_ttl(env, &key);
+    env.storage().persistent().has(&key)
 }
 
 pub fn set_authorized_bank(env: &Env, bank: &Address, authorized: bool) {
@@ -109,6 +124,8 @@ pub fn set_blood_unit(env: &Env, blood_unit: &BloodUnit) {
     env.storage()
         .persistent()
         .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    // A unit that remains live must retain its independent recovery reference.
+    extend_page_ttl(env, &DataKey::UnitReservation(blood_unit.id));
 }
 
 pub fn get_blood_unit(env: &Env, id: u64) -> Option<BloodUnit> {
@@ -157,6 +174,147 @@ pub fn add_to_blood_type_index(env: &Env, blood_unit: &BloodUnit) {
         env.storage()
             .persistent()
             .extend_ttl(&page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+}
+
+/// Add an available unit to the compact, per-type index used by matching.
+pub fn add_to_available_blood_type_index(env: &Env, blood_unit: &BloodUnit) {
+    let meta_key = DataKey::AvailableBloodTypeIndexMeta(blood_unit.blood_type);
+    let current_page: u32 = env.storage().persistent().get(&meta_key).unwrap_or(0);
+    let page_key = DataKey::AvailableBloodTypeIndexPage(blood_unit.blood_type, current_page);
+    let mut page: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&page_key)
+        .unwrap_or(Vec::new(env));
+
+    if page.len() >= INDEX_PAGE_SIZE {
+        let next_page = current_page + 1;
+        env.storage().persistent().set(&meta_key, &next_page);
+        env.storage()
+            .persistent()
+            .extend_ttl(&meta_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        let new_page_key =
+            DataKey::AvailableBloodTypeIndexPage(blood_unit.blood_type, next_page);
+        let mut new_page: Vec<u64> = Vec::new(env);
+        new_page.push_back(blood_unit.id);
+        env.storage().persistent().set(&new_page_key, &new_page);
+        env.storage()
+            .persistent()
+            .extend_ttl(&new_page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        set_available_blood_type_index_slot(env, blood_unit.id, next_page, 0);
+    } else {
+        let slot = page.len();
+        page.push_back(blood_unit.id);
+        env.storage().persistent().set(&page_key, &page);
+        env.storage()
+            .persistent()
+            .extend_ttl(&page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        set_available_blood_type_index_slot(env, blood_unit.id, current_page, slot);
+    }
+}
+
+fn set_available_blood_type_index_slot(env: &Env, blood_unit_id: u64, page: u32, slot: u32) {
+    let slot_key = DataKey::AvailableBloodTypeIndexSlot(blood_unit_id);
+    env.storage().persistent().set(&slot_key, &(page, slot));
+    env.storage()
+        .persistent()
+        .extend_ttl(&slot_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Remove an available unit while keeping pages dense so reads scale only with
+/// the number of currently available units.
+pub fn remove_from_available_blood_type_index(
+    env: &Env,
+    blood_unit_id: u64,
+    blood_type: BloodType,
+) {
+    let slot_key = DataKey::AvailableBloodTypeIndexSlot(blood_unit_id);
+    let (page_number, slot): (u32, u32) =
+        match env.storage().persistent().get(&slot_key) {
+            Some(position) => position,
+            None => return,
+        };
+    let meta_key = DataKey::AvailableBloodTypeIndexMeta(blood_type);
+    let last_page_number: u32 = env.storage().persistent().get(&meta_key).unwrap_or(0);
+    let page_key = DataKey::AvailableBloodTypeIndexPage(blood_type, page_number);
+    let mut page: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&page_key)
+        .unwrap_or(Vec::new(env));
+    let last_page_key =
+        DataKey::AvailableBloodTypeIndexPage(blood_type, last_page_number);
+    let mut last_page: Vec<u64> = if page_number == last_page_number {
+        page.clone()
+    } else {
+        env.storage()
+            .persistent()
+            .get(&last_page_key)
+            .unwrap_or(Vec::new(env))
+    };
+
+    let last_slot = last_page.len() - 1;
+    let moved_id = last_page.get(last_slot).unwrap();
+    if page_number == last_page_number {
+        if slot != last_slot {
+            page.set(slot, moved_id);
+            set_available_blood_type_index_slot(env, moved_id, page_number, slot);
+        }
+        page.pop_back();
+        if page.is_empty() && last_page_number > 0 {
+            env.storage().persistent().remove(&page_key);
+            let previous_page = last_page_number - 1;
+            env.storage().persistent().set(&meta_key, &previous_page);
+            env.storage()
+                .persistent()
+                .extend_ttl(&meta_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        } else {
+            env.storage().persistent().set(&page_key, &page);
+            env.storage()
+                .persistent()
+                .extend_ttl(&page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+    } else {
+        page.set(slot, moved_id);
+        set_available_blood_type_index_slot(env, moved_id, page_number, slot);
+        last_page.pop_back();
+        if last_page.is_empty() {
+            env.storage().persistent().remove(&last_page_key);
+            let previous_page = last_page_number - 1;
+            env.storage().persistent().set(&meta_key, &previous_page);
+            env.storage()
+                .persistent()
+                .extend_ttl(&meta_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        } else {
+            env.storage().persistent().set(&last_page_key, &last_page);
+            env.storage()
+                .persistent()
+                .extend_ttl(&last_page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        env.storage().persistent().set(&page_key, &page);
+        env.storage()
+            .persistent()
+            .extend_ttl(&page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+    env.storage().persistent().remove(&slot_key);
+}
+
+pub fn sync_available_blood_type_index(
+    env: &Env,
+    blood_unit: &BloodUnit,
+    old_status: BloodStatus,
+) {
+    match (
+        old_status == BloodStatus::Available,
+        blood_unit.status == BloodStatus::Available,
+    ) {
+        (true, false) => {
+            remove_from_available_blood_type_index(env, blood_unit.id, blood_unit.blood_type)
+        }
+        (false, true) => add_to_available_blood_type_index(env, blood_unit),
+        _ => {}
     }
 }
 
@@ -221,20 +379,64 @@ pub fn add_to_status_index(env: &Env, blood_unit: &BloodUnit) {
         env.storage()
             .persistent()
             .extend_ttl(&new_page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        set_status_index_slot(env, blood_unit.id, next_page, 0);
     } else {
+        let slot = page.len();
         page.push_back(blood_unit.id);
         env.storage().persistent().set(&page_key, &page);
         env.storage()
             .persistent()
             .extend_ttl(&page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        set_status_index_slot(env, blood_unit.id, current_page, slot);
     }
 }
 
-/// Remove a single ID from a status index bucket.
-/// Scans all pages until the ID is found, rebuilds that page without it.
+fn set_status_index_slot(env: &Env, blood_unit_id: u64, page: u32, slot: u32) {
+    let slot_key = DataKey::StatusIndexSlot(blood_unit_id);
+    env.storage().persistent().set(&slot_key, &(page, slot));
+    env.storage()
+        .persistent()
+        .extend_ttl(&slot_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Remove a single ID from a status index bucket in O(1) reads.
+/// The unit's (page, slot) position is looked up directly and the hole is
+/// filled by swap-removing the page's last element.
+/// Units indexed before positions were tracked fall back to a page scan.
 pub fn remove_from_status_index(env: &Env, blood_unit_id: u64, old_status: BloodStatus) {
+    let slot_key = DataKey::StatusIndexSlot(blood_unit_id);
+    let (page, slot): (u32, u32) = match env.storage().persistent().get(&slot_key) {
+        Some(position) => position,
+        None => return remove_from_status_index_scan(env, blood_unit_id, old_status),
+    };
+
+    let page_key = DataKey::StatusIndexPage(old_status, page);
+    let mut units: Vec<u64> = env
+        .storage()
+        .persistent()
+        .get(&page_key)
+        .unwrap_or(Vec::new(env));
+
+    let last_slot = units.len() - 1;
+    if slot != last_slot {
+        let moved_id = units.get(last_slot).unwrap();
+        units.set(slot, moved_id);
+        set_status_index_slot(env, moved_id, page, slot);
+    }
+    units.pop_back();
+
+    env.storage().persistent().set(&page_key, &units);
+    env.storage()
+        .persistent()
+        .extend_ttl(&page_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    env.storage().persistent().remove(&slot_key);
+}
+
+/// Legacy removal for units with no recorded slot: scans all pages from 0.
+fn remove_from_status_index_scan(env: &Env, blood_unit_id: u64, old_status: BloodStatus) {
     let meta_key = DataKey::StatusIndexMeta(old_status);
     let last_page: u32 = env.storage().persistent().get(&meta_key).unwrap_or(0);
+    extend_page_ttl(env, &meta_key);
 
     for p in 0..=last_page {
         let page_key = DataKey::StatusIndexPage(old_status, p);
@@ -243,6 +445,7 @@ pub fn remove_from_status_index(env: &Env, blood_unit_id: u64, old_status: Blood
             .persistent()
             .get(&page_key)
             .unwrap_or(Vec::new(env));
+        extend_page_ttl(env, &page_key);
 
         let mut updated: Vec<u64> = Vec::new(env);
         let mut found = false;
@@ -376,11 +579,12 @@ pub fn record_status_change(
         .extend_ttl(&count_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 }
 
-/// Return all history entries for a unit by iterating pages.
-/// Callers that only need recent entries should use `get_status_history_page`.
+/// Deprecated: this reads every history page in one invocation. Prefer
+/// `get_status_history_page` and `get_history_page_count` for bounded reads.
 pub fn get_status_history(env: &Env, blood_unit_id: u64) -> Vec<StatusChangeHistory> {
     let page_key = DataKey::StatusHistory(blood_unit_id);
     let last_page: u32 = env.storage().persistent().get(&page_key).unwrap_or(0);
+    extend_page_ttl(env, &page_key);
 
     let mut all: Vec<StatusChangeHistory> = Vec::new(env);
     for p in 0..=last_page {
@@ -390,6 +594,7 @@ pub fn get_status_history(env: &Env, blood_unit_id: u64) -> Vec<StatusChangeHist
             .persistent()
             .get(&page_data_key)
             .unwrap_or(Vec::new(env));
+        extend_page_ttl(env, &page_data_key);
         for i in 0..page.len() {
             all.push_back(page.get(i).unwrap());
         }
@@ -443,21 +648,21 @@ pub fn increment_reservation_id(env: &Env) -> u64 {
     next_id
 }
 
-/// Store a reservation in temporary storage and extend its TTL to cover `duration_seconds`.
+/// Store a reservation in persistent storage and extend its TTL to cover
+/// `duration_seconds` plus a grace period.
+///
+/// # Why persistent storage
+/// Temporary entries are deleted permanently once their TTL lapses. If a reservation
+/// were purged, its unit IDs would be unrecoverable and the units would stay stuck in
+/// `Reserved` forever. Persistent entries are restorable, but are not readable
+/// on-chain once archived without a restore operation. Durable per-unit references
+/// provide a recovery path that does not read the archived reservation.
 ///
 /// # Why we extend TTL here
-/// Soroban temporary-storage entries are assigned a network-default TTL at creation
-/// time (currently ~1 ledger on testnet, a few ledgers on mainnet). That default is
-/// far shorter than the maximum reservation duration (7 days). Without an explicit
-/// bump the entry would be archived/purged long before it logically expires, causing
-/// `get_reservation` to return `None` and leaving all reserved units permanently
-/// stuck in `Reserved` status with no automated recovery path.
-///
-/// We convert `duration_seconds` to ledgers (ceiling division, rounding up) and
-/// apply a small safety buffer (`RESERVATION_TTL_BUFFER_LEDGERS`) so that the entry
-/// is still readable at the exact moment `expiration_timestamp` is reached.
-/// The threshold is set to the same value so the entry is bumped unconditionally
-/// (i.e., `extend_ttl` always sets the TTL to `ttl_ledgers`).
+/// The TTL covers the full reservation duration plus `RESERVATION_EXPIRY_GRACE_LEDGERS`
+/// so the entry is still readable after `expiration_timestamp` long enough for anyone
+/// to call `expire_reservation`. The threshold is set to the same value so the entry is
+/// bumped unconditionally (i.e., `extend_ttl` always sets the TTL to `ttl_ledgers`).
 pub fn set_reservation(
     env: &Env,
     id: u64,
@@ -465,28 +670,54 @@ pub fn set_reservation(
     duration_seconds: u64,
 ) {
     let key = DataKey::Reservation(id);
-    env.storage().temporary().set(&key, reservation);
+    env.storage().persistent().set(&key, reservation);
 
     // Convert duration to ledgers (ceiling division so we never under-extend).
-    // Add a small buffer so the entry remains readable at the exact expiry instant.
-    const BUFFER_LEDGERS: u32 = 120; // ~10 minutes of headroom
     let duration_ledgers =
         (duration_seconds.saturating_add(LEDGER_CLOSE_SECS - 1) / LEDGER_CLOSE_SECS) as u32;
     let ttl_ledgers = duration_ledgers
-        .saturating_add(BUFFER_LEDGERS)
+        .saturating_add(RESERVATION_EXPIRY_GRACE_LEDGERS)
         .max(RESERVATION_TTL_MIN_LEDGERS);
 
     // threshold == ttl_ledgers forces an unconditional bump regardless of the
     // current remaining TTL (which is unknown / network-default at creation).
     env.storage()
-        .temporary()
+        .persistent()
         .extend_ttl(&key, ttl_ledgers, ttl_ledgers);
+
+    for unit_id in reservation.unit_ids.iter() {
+        let recovery_key = DataKey::UnitReservation(unit_id);
+        env.storage().persistent().set(
+            &recovery_key,
+            &crate::types::UnitReservation {
+                reservation_id: id,
+                expiration_timestamp: reservation.expiration_timestamp,
+                requester: reservation.requester.clone(),
+            },
+        );
+        env.storage()
+            .persistent()
+            .extend_ttl(&recovery_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+}
+
+pub fn get_unit_reservation(env: &Env, unit_id: u64) -> Option<crate::types::UnitReservation> {
+    let key = DataKey::UnitReservation(unit_id);
+    let reference = env.storage().persistent().get(&key);
+    extend_page_ttl(env, &key);
+    reference
+}
+
+pub fn remove_unit_reservation(env: &Env, unit_id: u64) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::UnitReservation(unit_id));
 }
 
 pub fn get_reservation(env: &Env, id: u64) -> Option<crate::types::Reservation> {
-    env.storage().temporary().get(&DataKey::Reservation(id))
+    env.storage().persistent().get(&DataKey::Reservation(id))
 }
 
 pub fn remove_reservation(env: &Env, id: u64) {
-    env.storage().temporary().remove(&DataKey::Reservation(id));
+    env.storage().persistent().remove(&DataKey::Reservation(id));
 }

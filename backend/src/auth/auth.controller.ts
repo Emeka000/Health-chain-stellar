@@ -26,6 +26,7 @@ import { Throttle } from '@nestjs/throttler';
 
 import { RateLimit } from '../common/decorators/rate-limit.decorator';
 import { IdempotencyInterceptor } from '../common/idempotency/idempotency.interceptor';
+import { getClientIp } from '../common/utils/client-ip.util';
 
 import { AuthService } from './auth.service';
 import { PasswordResetService } from './password-reset.service';
@@ -62,7 +63,6 @@ export class AuthController {
   ) {}
 
   @Public()
-  @UseInterceptors(IdempotencyInterceptor)
   @Post('register')
   @ApiOperation({
     summary: 'Register a new user',
@@ -119,7 +119,6 @@ export class AuthController {
 
   @Public()
   @Throttle({ default: { limit: 5, ttl: 60_000 } })
-  @UseInterceptors(IdempotencyInterceptor)
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -178,15 +177,13 @@ export class AuthController {
   })
   async login(@Body() loginDto: LoginDto, @Request() req: any) {
     const meta = {
-      ipAddress: (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ?? req.ip ?? null,
+      ipAddress: getClientIp(req),
       userAgent: (req.headers['user-agent'] as string) ?? null,
-      geoHint: (req.headers['x-geo-hint'] as string) ?? null,
     };
     return this.authService.login(loginDto, meta);
   }
 
   @Public()
-  @UseInterceptors(IdempotencyInterceptor)
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -234,7 +231,6 @@ export class AuthController {
     return this.authService.refreshToken(refreshTokenDto.refreshToken);
   }
 
-  @UseInterceptors(IdempotencyInterceptor)
   @Post('logout')
   @HttpCode(HttpStatus.OK)
   @ApiBearerAuth()
@@ -345,7 +341,6 @@ export class AuthController {
     return this.authService.revokeIfRisky(req.user.id, sessionId, minLevel ?? RiskLevel.HIGH);
   }
 
-  @UseInterceptors(IdempotencyInterceptor)
   @Post('change-password')
   @HttpCode(HttpStatus.OK)
   @ApiBearerAuth()
@@ -535,9 +530,8 @@ export class AuthController {
   })
   async exchangeMfaToken(@Body() dto: MfaExchangeDto, @Request() req: any) {
     const meta = {
-      ipAddress: (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ?? req.ip ?? null,
+      ipAddress: getClientIp(req),
       userAgent: (req.headers['user-agent'] as string) ?? null,
-      geoHint: (req.headers['x-geo-hint'] as string) ?? null,
     };
     return this.authService.exchangeMfaToken(dto.mfaToken, meta);
   }

@@ -1,5 +1,3 @@
-import { extname } from 'path';
-
 import {
   Controller,
   Get,
@@ -10,19 +8,27 @@ import {
   Delete,
   HttpCode,
   HttpStatus,
+  BadRequestException,
   Request,
   UseInterceptors,
   UploadedFile,
   Query,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import {
+  ApiBearerAuth,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
 
-import { diskStorage } from 'multer';
+import { memoryStorage } from 'multer';
 
 import { RequirePermissions } from '../auth/decorators/require-permissions.decorator';
 import { Permission } from '../auth/enums/permission.enum';
 import { Auditable } from '../common/audit/auditable.decorator';
 import { AuditLogInterceptor } from '../common/audit/audit-log.interceptor';
+import { getClientIp } from '../common/utils/client-ip.util';
 
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UsersService } from './users.service';
@@ -67,7 +73,7 @@ export class UsersController {
   ) {
     return this.usersService.update(req.user?.id, updateProfileDto, {
       actorId: req.user?.id,
-      ipAddress: req.headers?.['x-forwarded-for'] ?? req.ip,
+      ipAddress: getClientIp(req),
       userAgent: req.headers?.['user-agent'],
     });
   }
@@ -85,7 +91,7 @@ export class UsersController {
   ) {
     return this.usersService.update(id, updateProfileDto, {
       actorId: req.user?.id,
-      ipAddress: req.headers?.['x-forwarded-for'] ?? req.ip,
+      ipAddress: getClientIp(req),
       userAgent: req.headers?.['user-agent'],
     });
   }
@@ -96,21 +102,25 @@ export class UsersController {
   @Post('profile/avatar')
   @UseInterceptors(
     FileInterceptor('file', {
-      storage: diskStorage({
-        destination: './uploads/temp',
-        filename: (req, file, cb) => {
-          const randomName = Array(32)
-            .fill(null)
-            .map(() => Math.round(Math.random() * 16).toString(16))
-            .join('');
-          cb(null, `${randomName}${extname(file.originalname)}`);
-        },
-      }),
+      storage: memoryStorage(),
+      limits: { fileSize: 5 * 1024 * 1024 },
+      fileFilter: (req, file, cb) => {
+        const allowedMimeTypes = ['image/png', 'image/jpeg', 'image/webp'];
+        if (!allowedMimeTypes.includes(file.mimetype)) {
+          return cb(
+            new BadRequestException(
+              'Only PNG, JPEG and WebP images are allowed',
+            ),
+            false,
+          );
+        }
+        cb(null, true);
+      },
     }),
   )
   uploadAvatar(@UploadedFile() file: Express.Multer.File, @Request() req: any) {
     return this.usersService.uploadAvatar(req.user?.id, file, {
-      ipAddress: req.headers?.['x-forwarded-for'] ?? req.ip,
+      ipAddress: getClientIp(req),
       userAgent: req.headers?.['user-agent'],
     });
   }
@@ -122,7 +132,7 @@ export class UsersController {
   @HttpCode(HttpStatus.OK)
   deleteAvatar(@Request() req: any) {
     return this.usersService.deleteAvatar(req.user?.id, {
-      ipAddress: req.headers?.['x-forwarded-for'] ?? req.ip,
+      ipAddress: getClientIp(req),
       userAgent: req.headers?.['user-agent'],
     });
   }

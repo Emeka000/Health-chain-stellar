@@ -37,6 +37,12 @@ pub struct OracleRemoved {
     pub oracle: Address,
 }
 
+#[contractevent(topics = ["oracle", "assigned"], data_format = "vec")]
+pub struct OracleAssigned {
+    pub unit_id: u64,
+    pub oracle: Address,
+}
+
 #[contractevent(topics = ["tmp_excur"], data_format = "vec")]
 pub struct ExcursionReported {
     pub unit_id: u64,
@@ -47,6 +53,13 @@ pub struct ExcursionReported {
 #[contractevent(topics = ["temp", "reset"], data_format = "single-value")]
 pub struct CompromisedReset {
     pub unit_id: u64,
+}
+
+#[contractevent(topics = ["temp", "compromised"], data_format = "vec")]
+pub struct UnitCompromised {
+    pub unit_id: u64,
+    pub streak: u32,
+    pub timestamp: u64,
 }
 
 #[contractevent(topics = ["tmp_viol"], data_format = "vec")]
@@ -76,6 +89,10 @@ const GOVERNANCE_DELAY_SECONDS: u64 = 7 * 24 * 3600;
 /// Entries are bumped whenever their remaining TTL falls below the threshold.
 const ORACLE_BUMP_THRESHOLD: u32 = 518_400; // ~30 days
 const ORACLE_BUMP_TO: u32 = 1_036_800; // ~60 days
+/// TTL constants for pending threshold changes. The entry must outlive the
+/// 7-day governance delay, so it is bumped well past `effective_at`.
+const PENDING_CHANGE_BUMP_THRESHOLD: u32 = 518_400; // ~30 days
+const PENDING_CHANGE_BUMP_TO: u32 = 1_036_800; // ~60 days
 
 #[contract]
 pub struct TemperatureContract;
@@ -89,11 +106,28 @@ pub trait CoordinatorContractInterface {
         payment_id: u64,
         excursion_summary: ExcursionSummary,
     ) -> Result<(), soroban_sdk::Error>;
+
+    fn is_unit_linked_to_payment(
+        env: soroban_sdk::Env,
+        unit_id: u64,
+        payment_id: u64,
+    ) -> Result<bool, soroban_sdk::Error>;
+}
+
+/// Trusted inventory interface for temperature-triggered compromise updates.
+#[contractclient(name = "InventoryContractClient")]
+pub trait InventoryContractInterface {
+    fn mark_compromised_from_temperature(
+        env: Env,
+        temperature_contract: Address,
+        unit_id: u64,
+    ) -> Result<(), soroban_sdk::Error>;
 }
 
 #[contractimpl]
 impl TemperatureContract {
     pub fn initialize(env: Env, admin: Address) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
 
         if env.storage().instance().has(&DataKey::Admin) {
@@ -104,7 +138,8 @@ impl TemperatureContract {
         Ok(())
     }
 
-    pub fn version(_env: Env) -> u32 {
+    pub fn version(env: Env) -> u32 {
+        storage::bump_instance_ttl(&env);
         CONTRACT_VERSION
     }
 
@@ -130,6 +165,7 @@ impl TemperatureContract {
         min_celsius_x100: i32,
         max_celsius_x100: i32,
     ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
         // Verify the caller is the stored admin, not just that they signed
@@ -142,6 +178,14 @@ impl TemperatureContract {
         }
         Self::validate_threshold(min_celsius_x100, max_celsius_x100)?;
 
+        // Reject a second proposal while one is pending: silently replacing
+        // the existing proposal would restart the 7-day clock and let the
+        // admin keep a change permanently out of reach of the timelock.
+        let pending_key = DataKey::PendingThresholdChange(unit_id);
+        if env.storage().persistent().has(&pending_key) {
+            return Err(ContractError::PendingChangeExists);
+        }
+
         let effective_at = env.ledger().timestamp() + GOVERNANCE_DELAY_SECONDS;
         let pending_change = PendingThresholdChange {
             unit_id,
@@ -151,9 +195,14 @@ impl TemperatureContract {
             proposed_by: admin.clone(),
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::PendingThresholdChange(unit_id), &pending_change);
+        env.storage().persistent().set(&pending_key, &pending_change);
+        // Keep the pending entry alive past its effective_at so it cannot
+        // archive before the timelock elapses.
+        env.storage().persistent().extend_ttl(
+            &pending_key,
+            PENDING_CHANGE_BUMP_THRESHOLD,
+            PENDING_CHANGE_BUMP_TO,
+        );
 
         // Emit event for transparency
         ThresholdProposed {
@@ -169,6 +218,7 @@ impl TemperatureContract {
 
     /// Pause all state-mutating functions. Admin only.
     pub fn pause(env: Env, admin: Address) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         let stored_admin = storage::get_admin(&env);
         if admin != stored_admin {
@@ -192,6 +242,7 @@ impl TemperatureContract {
     /// - `ChangeNotReady`: Time-lock period has not elapsed yet
     /// - `InvalidThreshold`: The pending change is outside the allowed band
     pub fn apply_threshold_change(env: Env, unit_id: u64) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         Self::require_not_paused(&env)?;
         let pending_change: PendingThresholdChange = env
             .storage()
@@ -235,16 +286,15 @@ impl TemperatureContract {
 
     /// Get pending threshold change for a unit (if any)
     pub fn get_pending_threshold_change(env: Env, unit_id: u64) -> Option<PendingThresholdChange> {
+        storage::bump_instance_ttl(&env);
         env.storage()
             .persistent()
             .get(&DataKey::PendingThresholdChange(unit_id))
     }
 
-    /// Set threshold immediately (legacy method - kept for backward compatibility)
-    ///
-    /// WARNING: This bypasses governance. Consider using propose_threshold_change instead.
     /// Unpause the contract. Admin only.
     pub fn unpause(env: Env, admin: Address) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         let stored_admin = storage::get_admin(&env);
         if admin != stored_admin {
@@ -256,6 +306,7 @@ impl TemperatureContract {
 
     /// Returns whether the contract is currently paused.
     pub fn is_paused(env: Env) -> bool {
+        storage::bump_instance_ttl(&env);
         env.storage()
             .instance()
             .get(&DataKey::Paused)
@@ -287,6 +338,18 @@ impl TemperatureContract {
         Ok(())
     }
 
+    /// Set the initial threshold for a unit that has none yet, and bind the
+    /// unit to the oracle that will monitor it.
+    ///
+    /// This is the only immediate threshold write. Once a threshold exists,
+    /// every change must go through `propose_threshold_change` →
+    /// `apply_threshold_change` so the 7-day timelock cannot be bypassed.
+    ///
+    /// # Errors
+    /// - `Unauthorized`: Caller is not the admin
+    /// - `ContractPaused`: Contract is paused
+    /// - `InvalidThreshold`: Min >= Max, or either bound outside the allowed band
+    /// - `ThresholdAlreadySet`: The unit already has a threshold
     pub fn set_threshold(
         env: Env,
         admin: Address,
@@ -294,6 +357,7 @@ impl TemperatureContract {
         min_celsius_x100: i32,
         max_celsius_x100: i32,
     ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
 
@@ -304,6 +368,12 @@ impl TemperatureContract {
 
         Self::validate_threshold(min_celsius_x100, max_celsius_x100)?;
 
+        // Only allow initial setup: an existing threshold can only be changed
+        // through the timelocked governance path.
+        if storage::get_threshold(&env, unit_id).is_some() {
+            return Err(ContractError::ThresholdAlreadySet);
+        }
+
         let threshold = TemperatureThreshold {
             min_celsius_x100,
             max_celsius_x100,
@@ -312,12 +382,93 @@ impl TemperatureContract {
         Ok(())
     }
 
+    /// Register the oracle assigned to monitor `unit_id`.
+    ///
+    /// Only the assigned oracle (or the admin) may log readings for the unit,
+    /// so a single compromised sensor key cannot fabricate excursions for, or
+    /// mask violations on, every other unit. The oracle must be whitelisted.
+    pub fn assign_oracle(
+        env: Env,
+        admin: Address,
+        unit_id: u64,
+        oracle: Address,
+    ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
+        admin.require_auth();
+        let stored_admin = storage::get_admin(&env);
+        if admin != stored_admin {
+            return Err(ContractError::Unauthorized);
+        }
+        let is_approved: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OracleApproved(oracle.clone()))
+            .unwrap_or(false);
+        if !is_approved {
+            return Err(ContractError::OracleNotWhitelisted);
+        }
+
+        let key = DataKey::AssignedOracle(unit_id);
+        let previous: Option<Address> = env.storage().persistent().get(&key);
+        if previous.as_ref() == Some(&oracle) {
+            return Ok(());
+        }
+        if let Some(previous_oracle) = previous {
+            Self::unindex_unit(&env, &previous_oracle, unit_id);
+        }
+
+        env.storage().persistent().set(&key, &oracle);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, ORACLE_BUMP_THRESHOLD, ORACLE_BUMP_TO);
+
+        let units_key = DataKey::OracleUnits(oracle.clone());
+        let mut units: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&units_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        units.push_back(unit_id);
+        env.storage().persistent().set(&units_key, &units);
+        env.storage()
+            .persistent()
+            .extend_ttl(&units_key, ORACLE_BUMP_THRESHOLD, ORACLE_BUMP_TO);
+
+        OracleAssigned { unit_id, oracle }.publish(&env);
+        Ok(())
+    }
+
+    /// Drop `unit_id` from the reverse index of `oracle`, if present.
+    fn unindex_unit(env: &Env, oracle: &Address, unit_id: u64) {
+        let units_key = DataKey::OracleUnits(oracle.clone());
+        let mut units: Vec<u64> = match env.storage().persistent().get(&units_key) {
+            Some(units) => units,
+            None => return,
+        };
+        if let Some(index) = units.first_index_of(unit_id) {
+            units.remove(index);
+        }
+        env.storage().persistent().set(&units_key, &units);
+        env.storage()
+            .persistent()
+            .extend_ttl(&units_key, ORACLE_BUMP_THRESHOLD, ORACLE_BUMP_TO);
+    }
+
+    /// Return the oracle assigned to `unit_id`, if any.
+    pub fn get_assigned_oracle(env: Env, unit_id: u64) -> Option<Address> {
+        storage::bump_instance_ttl(&env);
+        env.storage()
+            .persistent()
+            .get(&DataKey::AssignedOracle(unit_id))
+    }
+
     pub fn log_reading(
         env: Env,
         oracle: Address,
         unit_id: u64,
         temperature_celsius_x100: i32,
     ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         oracle.require_auth();
         Self::require_not_paused(&env)?;
 
@@ -332,6 +483,21 @@ impl TemperatureContract {
 
         if !is_admin && !is_approved {
             return Err(ContractError::OracleNotWhitelisted);
+        }
+
+        // Bind the reading to the unit's assigned oracle. The admin may still
+        // log for any unit (e.g. manual calibration), but a whitelisted oracle
+        // may only log for the unit it was assigned to.
+        if !is_admin {
+            let assigned: Option<Address> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::AssignedOracle(unit_id));
+            if let Some(assigned_oracle) = assigned {
+                if assigned_oracle != oracle {
+                    return Err(ContractError::OracleNotAssignedToUnit);
+                }
+            }
         }
 
         if !(MIN_PLAUSIBLE_TEMP_CELSIUS_X100..=MAX_PLAUSIBLE_TEMP_CELSIUS_X100)
@@ -388,15 +554,42 @@ impl TemperatureContract {
             .persistent()
             .extend_ttl(&streak_key, ORACLE_BUMP_THRESHOLD, ORACLE_BUMP_TO);
 
-        // Check if unit should be compromised (3 consecutive violations)
-        if new_streak >= 3 {
-            let compromised_key = DataKey::IsCompromised(unit_id);
+        // Only publish and notify inventory on the transition into compromised.
+        let compromised_key = DataKey::IsCompromised(unit_id);
+        let was_compromised: bool = env
+            .storage()
+            .persistent()
+            .get(&compromised_key)
+            .unwrap_or(false);
+        if new_streak >= 3 && !was_compromised {
             env.storage().persistent().set(&compromised_key, &true);
             env.storage().persistent().extend_ttl(
                 &compromised_key,
                 ORACLE_BUMP_THRESHOLD,
                 ORACLE_BUMP_TO,
             );
+
+            UnitCompromised {
+                unit_id,
+                streak: new_streak,
+                timestamp,
+            }
+            .publish(&env);
+
+            if let Some(inventory_address) = env
+                .storage()
+                .instance()
+                .get::<_, Address>(&DataKey::InventoryContract)
+            {
+                let inventory = InventoryContractClient::new(&env, &inventory_address);
+                inventory
+                    .try_mark_compromised_from_temperature(
+                        &env.current_contract_address(),
+                        &unit_id,
+                    )
+                    .map_err(|_| ContractError::InventoryCallFailed)?
+                    .map_err(|_| ContractError::InventoryCallFailed)?;
+            }
         }
 
         // Use the cached "current page" cursor so insertion is O(1) instead
@@ -434,6 +627,7 @@ impl TemperatureContract {
         page: u32,
         page_size: u32,
     ) -> Result<Vec<TemperatureReading>, ContractError> {
+        storage::bump_instance_ttl(&env);
         let page_size = page_size.min(100);
         let mut violations = Vec::new(&env);
         let mut collected = 0u32;
@@ -480,6 +674,7 @@ impl TemperatureContract {
         page: u32,
         page_size: u32,
     ) -> Result<Vec<TemperatureReading>, ContractError> {
+        storage::bump_instance_ttl(&env);
         let page_size = page_size.min(100);
         let mut all_readings = Vec::new(&env);
         let mut collected = 0u32;
@@ -525,6 +720,7 @@ impl TemperatureContract {
         env: Env,
         unit_id: u64,
     ) -> Result<TemperatureSummary, ContractError> {
+        storage::bump_instance_ttl(&env);
         let mut count: u32 = 0;
         let mut sum: i64 = 0; // Use i64 to prevent overflow
         let mut min_temp: i32 = i32::MAX;
@@ -591,6 +787,7 @@ impl TemperatureContract {
     /// # Returns
     /// Current consecutive violation count
     pub fn get_consecutive_violation_streak(env: Env, unit_id: u64) -> u32 {
+        storage::bump_instance_ttl(&env);
         let streak_key = DataKey::ConsecutiveViolationStreak(unit_id);
         let streak = env.storage().persistent().get(&streak_key).unwrap_or(0);
         if streak > 0 {
@@ -611,6 +808,7 @@ impl TemperatureContract {
     /// # Returns
     /// `true` if unit has 3 or more consecutive violations (compromised), `false` otherwise
     pub fn is_compromised(env: Env, unit_id: u64) -> bool {
+        storage::bump_instance_ttl(&env);
         let compromised_key = DataKey::IsCompromised(unit_id);
         let is_compromised = env
             .storage()
@@ -640,6 +838,7 @@ impl TemperatureContract {
         admin: Address,
         unit_id: u64,
     ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
 
@@ -670,12 +869,30 @@ impl TemperatureContract {
 
     // ── Coordinator integration ────────────────────────────────────────────────
 
+    /// Configure the inventory contract that receives compromise transitions.
+    /// Admin only.
+    pub fn set_inventory_contract(
+        env: Env,
+        admin: Address,
+        inventory: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        if admin != storage::get_admin(&env) {
+            return Err(ContractError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::InventoryContract, &inventory);
+        Ok(())
+    }
+
     /// Configure the coordinator contract address. Admin only.
     pub fn set_coordinator(
         env: Env,
         admin: Address,
         coordinator: Address,
     ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         let stored_admin = storage::get_admin(&env);
         if admin != stored_admin {
@@ -698,6 +915,7 @@ impl TemperatureContract {
     /// without growing instance storage or impacting unrelated contract calls.
     /// Membership checks are O(1) regardless of whitelist size.
     pub fn add_oracle(env: Env, admin: Address, oracle: Address) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         let stored_admin = storage::get_admin(&env);
         if admin != stored_admin {
@@ -718,6 +936,10 @@ impl TemperatureContract {
     /// Use this for oracle rotation (replacing a compromised sensor) or
     /// temporary suspension (taking a sensor offline for maintenance).
     ///
+    /// Every unit bound to the oracle is unassigned, so none is left pointing
+    /// at an oracle that can no longer log. Those units accept readings from
+    /// any whitelisted oracle until the admin assigns them again.
+    ///
     /// # Arguments
     /// * `admin`  - Admin address performing the removal
     /// * `oracle` - Oracle address to de-whitelist
@@ -725,10 +947,21 @@ impl TemperatureContract {
     /// # Errors
     /// - `Unauthorized` - Caller is not the admin
     pub fn remove_oracle(env: Env, admin: Address, oracle: Address) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         let stored_admin = storage::get_admin(&env);
         if admin != stored_admin {
             return Err(ContractError::Unauthorized);
+        }
+        // shortcut: unindexing walks every unit the oracle owns in one call, so this is O(units per oracle) and can hit instruction limits for very large fleets; upgrade to paged unassignment when a single oracle covers thousands of units.
+        let units_key = DataKey::OracleUnits(oracle.clone());
+        if let Some(units) = env.storage().persistent().get::<_, Vec<u64>>(&units_key) {
+            for unit_id in units.iter() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::AssignedOracle(unit_id));
+            }
+            env.storage().persistent().remove(&units_key);
         }
         let key = DataKey::OracleApproved(oracle.clone());
         env.storage().persistent().remove(&key);
@@ -743,6 +976,7 @@ impl TemperatureContract {
     ///
     /// O(1) — reads a single persistent() entry regardless of whitelist size.
     pub fn is_oracle(env: Env, address: Address) -> bool {
+        storage::bump_instance_ttl(&env);
         let stored_admin = storage::get_admin(&env);
         if address == stored_admin {
             return true;
@@ -775,6 +1009,7 @@ impl TemperatureContract {
         payment_id: u64,
         excursion_summary: ExcursionSummary,
     ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         caller.require_auth();
         Self::require_not_paused(&env)?;
 
@@ -799,6 +1034,30 @@ impl TemperatureContract {
             return Err(ContractError::ExcursionSummaryMismatch);
         }
 
+        // Only an active compromise (live streak >= threshold) may dispute a
+        // payment. Stale violations after a streak reset must not count.
+        if !Self::is_compromised(env.clone(), unit_id) {
+            return Err(ContractError::UnitNotCompromised);
+        }
+
+        // Bind the payment to the unit: the coordinator must confirm that
+        // `payment_id` actually pays for a request this unit was allocated to,
+        // otherwise any oracle could dispute an unrelated payment.
+        let coordinator_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::CoordinatorContract)
+            .ok_or(ContractError::CoordinatorNotSet)?;
+
+        let coord_client = CoordinatorContractClient::new(&env, &coordinator_addr);
+        let is_linked = coord_client
+            .try_is_unit_linked_to_payment(&unit_id, &payment_id)
+            .map_err(|_| ContractError::CoordinatorCallFailed)?
+            .map_err(|_| ContractError::CoordinatorCallFailed)?;
+        if !is_linked {
+            return Err(ContractError::PaymentUnitMismatch);
+        }
+
         // Derive violation_count/peak_celsius_x100/detected_at from the
         // actual stored readings rather than trusting caller input — this
         // also verifies the unit has recorded violations before reporting.
@@ -811,13 +1070,6 @@ impl TemperatureContract {
             detected_at,
         };
 
-        let coordinator_addr: Address = env
-            .storage()
-            .instance()
-            .get(&DataKey::CoordinatorContract)
-            .ok_or(ContractError::CoordinatorNotSet)?;
-
-        let coord_client = CoordinatorContractClient::new(&env, &coordinator_addr);
         coord_client
             .try_flag_temperature_breach(&caller, &payment_id, &verified_summary)
             .map_err(|_| ContractError::CoordinatorCallFailed)?
@@ -899,6 +1151,7 @@ impl TemperatureContract {
         admin: Address,
         new_wasm_hash: soroban_sdk::BytesN<32>,
     ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
         admin.require_auth();
         let stored_admin = storage::get_admin(&env);
         if admin != stored_admin {
@@ -912,8 +1165,54 @@ impl TemperatureContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Events as _};
-    use soroban_sdk::{Symbol, TryFromVal};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
+    use soroban_sdk::{contract, contractimpl, contracttype, Symbol, TryFromVal};
+
+    #[contracttype]
+    #[derive(Clone)]
+    enum InventoryMockKey {
+        TemperatureContract,
+        Compromised(u64),
+    }
+
+    #[contract]
+    struct InventoryMock;
+
+    #[contractimpl]
+    impl InventoryMock {
+        pub fn set_temperature_contract(env: Env, temperature_contract: Address) {
+            env.storage()
+                .instance()
+                .set(&InventoryMockKey::TemperatureContract, &temperature_contract);
+        }
+
+        pub fn mark_compromised_from_temperature(
+            env: Env,
+            temperature_contract: Address,
+            unit_id: u64,
+        ) -> Result<(), soroban_sdk::Error> {
+            temperature_contract.require_auth();
+            let trusted: Address = env
+                .storage()
+                .instance()
+                .get(&InventoryMockKey::TemperatureContract)
+                .unwrap();
+            if trusted != temperature_contract {
+                return Err(soroban_sdk::Error::from_contract_error(1));
+            }
+            env.storage()
+                .instance()
+                .set(&InventoryMockKey::Compromised(unit_id), &true);
+            Ok(())
+        }
+
+        pub fn is_compromised(env: Env, unit_id: u64) -> bool {
+            env.storage()
+                .instance()
+                .get(&InventoryMockKey::Compromised(unit_id))
+                .unwrap_or(false)
+        }
+    }
 
     fn create_test_contract<'a>() -> (Env, Address, Address, TemperatureContractClient<'a>) {
         let env = Env::default();
@@ -932,6 +1231,60 @@ mod tests {
         client.add_oracle(&admin, &oracle);
 
         (env, admin, oracle, client)
+    }
+
+    #[test]
+    fn third_consecutive_violation_emits_event_and_compromises_inventory_unit() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let inventory_id = env.register(InventoryMock, ());
+        let inventory = InventoryMockClient::new(&env, &inventory_id);
+
+        let temperature_id = env.register(TemperatureContract, ());
+        let client = TemperatureContractClient::new(&env, &temperature_id);
+        let admin = Address::generate(&env);
+        let oracle = Address::generate(&env);
+        let unit_id = 42u64;
+        env.ledger().set_timestamp(1000);
+        client.initialize(&admin);
+        client.add_oracle(&admin, &oracle);
+        client.set_threshold(&admin, &unit_id, &200, &600);
+        inventory.set_temperature_contract(&temperature_id);
+        client.set_inventory_contract(&admin, &inventory_id);
+        client.assign_oracle(&admin, &unit_id, &oracle);
+
+        client.log_reading(&oracle, &unit_id, &900);
+        client.log_reading(&oracle, &unit_id, &900);
+        client.log_reading(&oracle, &unit_id, &900);
+
+        assert!(client.is_compromised(&unit_id));
+        assert!(inventory.is_compromised(&unit_id));
+        let compromised_event = env
+            .events()
+            .all()
+            .iter()
+            .find(|(_, topics, _)| {
+                topics.iter().any(|topic| {
+                    Symbol::try_from_val(&env, &topic)
+                        == Ok(Symbol::new(&env, "compromised"))
+                })
+            })
+            .expect("Expected UnitCompromised event");
+        let payload =
+            Vec::<soroban_sdk::Val>::try_from_val(&env, &compromised_event.2).unwrap();
+        assert_eq!(
+            u64::try_from_val(&env, &payload.get(0).unwrap()).unwrap(),
+            unit_id
+        );
+        assert_eq!(
+            u32::try_from_val(&env, &payload.get(1).unwrap()).unwrap(),
+            3
+        );
+        assert_eq!(
+            u64::try_from_val(&env, &payload.get(2).unwrap()).unwrap(),
+            1000
+        );
     }
 
     #[test]
@@ -1810,5 +2163,93 @@ mod tests {
             &MIN_THRESHOLD_CELSIUS_X100,
             &MAX_THRESHOLD_CELSIUS_X100,
         );
+    }
+
+    /// #1646: once a threshold exists, set_threshold cannot change it without
+    /// going through the timelock.
+    #[test]
+    fn test_set_threshold_cannot_bypass_timelock() {
+        let (_env, admin, _oracle, client) = create_test_contract();
+        let unit_id = 9u64;
+        client.set_threshold(&admin, &unit_id, &200, &600);
+
+        assert_eq!(
+            client.try_set_threshold(&admin, &unit_id, &100, &500),
+            Err(Ok(ContractError::ThresholdAlreadySet))
+        );
+        // The original threshold is untouched.
+        client.log_reading(&admin, &unit_id, &400);
+        let readings = client.get_readings(&unit_id, &0u32, &100u32);
+        assert_eq!(readings.len(), 1);
+    }
+
+    /// #1648: an oracle assigned to one unit cannot log for another.
+    #[test]
+    fn test_oracle_cannot_log_for_unassigned_unit() {
+        let (env, admin, oracle, client) = create_test_contract();
+        let unit_a = 10u64;
+        let unit_b = 11u64;
+        client.set_threshold(&admin, &unit_a, &200, &600);
+        client.set_threshold(&admin, &unit_b, &200, &600);
+        client.assign_oracle(&admin, &unit_a, &oracle);
+
+        // Assigned oracle can log for unit A.
+        client.log_reading(&oracle, &unit_a, &400);
+
+        // But not for unit B.
+        let other = Address::generate(&env);
+        client.add_oracle(&admin, &other);
+        client.assign_oracle(&admin, &unit_b, &other);
+        assert_eq!(
+            client.try_log_reading(&oracle, &unit_b, &400),
+            Err(Ok(ContractError::OracleNotAssignedToUnit))
+        );
+
+        // Admin may still log for any unit.
+        client.log_reading(&admin, &unit_b, &400);
+    }
+
+    /// #1649: a second proposal while one is pending is rejected.
+    #[test]
+    fn test_second_proposal_rejected_while_pending() {
+        let (_env, admin, _oracle, client) = create_test_contract();
+        let unit_id = 12u64;
+        client.propose_threshold_change(&admin, &unit_id, &200, &600);
+        assert_eq!(
+            client.try_propose_threshold_change(&admin, &unit_id, &100, &500),
+            Err(Ok(ContractError::PendingChangeExists))
+        );
+        let pending = client.get_pending_threshold_change(&unit_id).unwrap();
+        assert_eq!(pending.new_min_celsius_x100, 200);
+        assert_eq!(pending.new_max_celsius_x100, 600);
+    }
+
+    /// Instance storage (admin, paused flag, coordinator) must not archive
+    /// between calls: advance well past the default instance TTL and past the
+    /// bump threshold several times and check the contract still works.
+    #[test]
+    fn test_instance_ttl_extended_across_long_ledger_gaps() {
+        use soroban_sdk::testutils::Ledger as _;
+
+        let (env, admin, _oracle, client) = create_test_contract();
+        let advance = |env: &Env| {
+            env.ledger().with_mut(|li| {
+                li.sequence_number += 600_000;
+                li.timestamp += 600_000 * 5;
+            });
+        };
+
+        advance(&env);
+        assert!(!client.is_paused());
+        client.pause(&admin);
+
+        advance(&env);
+        assert!(client.is_paused());
+        client.unpause(&admin);
+
+        advance(&env);
+        assert!(!client.is_paused());
+        let coordinator = Address::generate(&env);
+        client.set_coordinator(&admin, &coordinator);
     }
 }

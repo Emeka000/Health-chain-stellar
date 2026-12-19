@@ -7,13 +7,14 @@ import {
   Req,
   Res,
 } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { OrgStatsService } from './org-stats.service';
 import { exportToExcel, exportToPdf } from './export.helper';
 
 @ApiTags('Organizations')
 @ApiBearerAuth()
-@Controller('api/v1/organization/stats')
+@Controller('organization/stats')
 export class OrgStatsController {
   constructor(private readonly statsService: OrgStatsService) {}
 

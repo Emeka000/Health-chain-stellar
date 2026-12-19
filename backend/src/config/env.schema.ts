@@ -37,14 +37,19 @@ export class EnvironmentVariables {
   @IsString()
   API_PREFIX: string = 'api/v1';
 
-  @IsOptional()
   @IsString()
-  CORS_ORIGIN: string = '*';
+  @IsNotEmpty({ message: 'CORS_ORIGIN is required' })
+  CORS_ORIGIN: string;
 
   @IsOptional()
   @Transform(({ value }) => value === 'true' || value === true)
   @IsBoolean()
   TRUST_PROXY: boolean = false;
+
+  @IsOptional()
+  @Transform(({ value }) => value === 'true' || value === true)
+  @IsBoolean()
+  ENABLE_SWAGGER: boolean = false;
 
   // ─── Database ─────────────────────────────────────────────────────────────
   // Canonical naming: DATABASE_* (not DB_*). All database config reads from these keys.

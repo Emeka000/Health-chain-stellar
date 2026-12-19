@@ -3,16 +3,16 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 
-import { BloodRequestEntity, Urgency } from '../../blood-requests/entities/blood-request.entity';
-import { OrderEntity } from '../../orders/entities/order.entity';
-import { OrderStatus } from '../../orders/enums/order-status.enum';
-import { PolicyCenterService } from '../../policy-center/policy-center.service';
-import { AnomalyIncidentEntity } from '../entities/anomaly-incident.entity';
+import { BloodRequestEntity, Urgency } from '../blood-requests/entities/blood-request.entity';
+import { OrderEntity } from '../orders/entities/order.entity';
+import { OrderStatus } from '../orders/enums/order-status.enum';
+import { PolicyCenterService } from '../policy-center/policy-center.service';
+import { AnomalyIncidentEntity } from './entities/anomaly-incident.entity';
 import {
   AnomalyType,
   AnomalySeverity,
   AnomalyStatus,
-} from '../enums/anomaly-type.enum';
+} from './enums/anomaly-type.enum';
 
 @Injectable()
 export class AnomalyScoringService {
@@ -217,32 +217,39 @@ export class AnomalyScoringService {
         data.hospitalId ? { hospitalId: data.hospitalId } : {},
       )
       .andWhere(
-        data.bloodType ? `a.metadata->>'bloodType' = :bloodType` : `a.metadata->>'bloodType' IS NULL`,
-        data.bloodType ? { bloodType: data.bloodType } : {},
-      );
-
-    const existing = await qb.getOne();
+        data.orderId ? 'a.order_id = :orderId' : 'a.order_id IS NULL',
+        data.orderId ? { orderId: data.orderId } : {},
+      )
+      .andWhere(
+        data.bloodRequestId
+          ? 'a.blood_request_id = :bloodRequestId'
+          : 'a.blood_request_id IS NULL',
+        data.bloodRequestId ? { bloodRequestId: data.bloodRequestId } : {},
+      )
+      .getOne();
 
     if (existing) {
-      await this.anomalyRepo.update(existing.id, {
-        description: data.description,
-        metadata: data.metadata ?? null,
-        severity: data.severity,
-        policyVersionRef: data.policyVersionRef ?? null,
-      });
+      this.logger.debug(
+        `Anomaly already open for ${data.type} (${data.riderId ?? data.hospitalId ?? data.orderId ?? data.bloodRequestId ?? 'global'})`,
+      );
       return;
     }
 
-    await this.anomalyRepo.save(
-      this.anomalyRepo.create({
-        ...data,
-        metadata: data.metadata ?? null,
-        orderId: data.orderId ?? null,
-        riderId: data.riderId ?? null,
-        hospitalId: data.hospitalId ?? null,
-        bloodRequestId: data.bloodRequestId ?? null,
-        policyVersionRef: data.policyVersionRef ?? null,
-      }),
-    );
+    const incident = this.anomalyRepo.create({
+      type: data.type,
+      severity: data.severity,
+      status: AnomalyStatus.OPEN,
+      description: data.description,
+      metadata: data.metadata ?? {},
+      orderId: data.orderId,
+      riderId: data.riderId,
+      hospitalId: data.hospitalId,
+      bloodRequestId: data.bloodRequestId,
+      policyVersionRef: data.policyVersionRef,
+      bloodType: data.bloodType,
+    });
+
+    await this.anomalyRepo.save(incident);
+    this.logger.warn(`Anomaly detected: ${data.type} — ${data.description}`);
   }
 }

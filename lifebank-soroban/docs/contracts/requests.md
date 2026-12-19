@@ -16,10 +16,10 @@ create_request()
       │
       ├──► Rejected  (terminal, from Pending or Approved)
       │
-      └──► Cancelled (terminal, from Pending, Approved, or InProgress)
+      └──► Cancelled (terminal, from Pending or Approved — manual cancel or expire_request)
 ```
 
-Only authorized hospitals can create requests. Only the admin can approve, reject, or fulfill. Either the owning hospital or the admin can cancel.
+Only authorized hospitals can create requests. Only the admin can approve, reject, or fulfill. Either the owning hospital or the admin can cancel. Anyone can expire a Pending or Approved request once its `required_by_timestamp` has passed.
 
 ## Public functions
 
@@ -33,7 +33,9 @@ pub fn initialize(
 ) -> Result<(), ContractError>
 ```
 
-One-time setup. Sets the admin, links the inventory contract, initializes the request counter, and authorizes the admin as the first hospital. Returns `AlreadyInitialized` if called again.
+One-time setup. Sets the admin, links the inventory contract and initializes the request counter. Returns `AlreadyInitialized` if called again.
+
+The admin is **not** granted any tenant role: it is not a hospital, blood bank or rider. Grant one explicitly with `authorize_hospital` etc., which emits the matching event.
 
 ---
 
@@ -97,9 +99,9 @@ pub fn cancel_request(
 ) -> Result<(), ContractError>
 ```
 
-Cancels a request. `caller` must be the owning hospital or the admin. Request must be in `Pending`, `Approved`, or `InProgress` state. `reason` must be non-empty.
+Cancels a request. `caller` must be the owning hospital or the admin. Request must be in `Pending` or `Approved` state. `reason` must be non-empty.
 
-- If a reservation exists on the inventory contract, it is released automatically.
+- If a reservation exists on the inventory contract, it is released automatically. If inventory refuses the release (for example while it is paused), the call fails with `InventoryReleaseFailed` and nothing changes. Retry once inventory accepts releases.
 - Records a history entry.
 - Emits `request_cancelled` event.
 
@@ -117,14 +119,66 @@ pub fn update_request_status(
 ) -> Result<(), ContractError>
 ```
 
-Admin-only. Transitions a request to `Approved`, `Rejected`, or `Fulfilled`.
+Admin-only, except that the rider assigned via `assign_rider` may drive `Approved → InProgress` (pickup).
 
-- `Approved`: only from `Pending`.
-- `Rejected`: from `Pending` or `Approved`; requires non-empty reason; releases any reservation.
+- `Approved`: from `Pending`, or from `InProgress` when a delivery failed and will be retried (#1805). The retry path requires a non-empty reason, keeps the reservation (the units stay held for this request), and clears the rider assignment, so `assign_rider` must be called again before the next pickup.
+- `InProgress`: from `Approved` (pickup by the assigned rider, or admin).
+- `Rejected`: from `Pending` or `Approved`; requires non-empty reason; releases any reservation back to `Available` (fails with `InventoryReleaseFailed` if inventory refuses).
+- `Rejected` from `InProgress` (failed delivery, giving up, #1805): requires non-empty reason; instead of releasing the reservation, the contract calls inventory's `compromise_reservation_by_ctr`, which marks the reserved/in-transit units `Compromised` so they cannot be re-matched, and removes the reservation. Fails with `InventoryReleaseFailed` (nothing changes) if inventory refuses. The rider assignment is cleared.
 - `Fulfilled`: from `Approved` or `InProgress`; sets `fulfilled_quantity_ml = quantity_ml`.
-- `InProgress`, `Pending`, `Cancelled` are not valid targets for this function.
+- `Pending` and `Cancelled` are not valid targets for this function.
+
+Records a history entry and emits `request_status_updated`. Both failed-delivery transitions additionally emit `delivery_failed` with `(request_id, actor, rider, new_status, reservation_compromised, timestamp)`.
 
 Records a history entry and emits `request_status_updated` event.
+
+---
+
+### set_coordinator_contract / update_status_by_contract
+
+```rust
+pub fn set_coordinator_contract(env: Env, coordinator_contract: Address) -> Result<(), ContractError>
+pub fn update_status_by_contract(
+    env: Env,
+    caller_contract: Address,
+    request_id: u64,
+    new_status: RequestStatus,
+    reason: String,
+) -> Result<(), ContractError>
+```
+
+`set_coordinator_contract` (admin only) configures the coordinator contract
+trusted to drive the request lifecycle. `update_status_by_contract` is how the
+coordinator does it: `caller_contract` must authorize (automatic for the direct
+invoking contract) and equal the configured coordinator.
+
+- `Approved` (on allocation), `InProgress` (on delivery) and `Fulfilled` (on
+  settlement) follow the same rules as `update_request_status`.
+- `Cancelled` (on rollback/expiry) follows `cancel_request`: only from
+  `Pending` or `Approved`, non-empty reason.
+- `Pending` and `Rejected` are not valid targets.
+
+Errors: `Unauthorized` (another address), `CoordinatorContractNotSet`,
+`RequestNotFound`, `InvalidRequestStatus`, `InvalidReason`, `ContractPaused`.
+
+---
+
+### expire_request
+
+```rust
+pub fn expire_request(env: Env, request_id: u64) -> Result<(), ContractError>
+```
+
+Permissionless: anyone can call it, and no authorization is required. Closes a `Pending` or `Approved` request whose `required_by_timestamp` is strictly earlier than the current ledger time.
+
+- Moves the request to `Cancelled` and records a history entry with reason `"Request expired"`. The actor is the requests contract's own address.
+- Releases any inventory reservation and removes the request from the hospital's open-request index.
+- Emits `request_expired` with `(request_id, required_by_timestamp, released_reservation, timestamp)`.
+- `InProgress` requests are never expired, because their units are already in transit.
+
+Errors: `RequestNotFound`, `InvalidRequestStatus` (not `Pending`/`Approved`), `RequestNotExpired` (deadline not yet passed), `InventoryReleaseFailed`.
+
+The matching contract also skips overdue `Pending` requests, and the payments contract refuses to take payment for them, even before `expire_request` has been called.
 
 ---
 
@@ -178,7 +232,50 @@ pub fn get_requests_by_hospital(
 ) -> Result<Vec<BloodRequest>, ContractError>
 ```
 
-Returns a paginated slice of requests for a hospital. `page` is zero-indexed. `page_size` is capped at 50.
+Returns a paginated slice of the hospital's **open** requests (`Pending`, `Approved`, `InProgress`). A request is removed from this index when it reaches a terminal status. `page` is zero-indexed. `page_size` is capped at 50.
+
+---
+
+### get_hospital_request_history / get_hospital_request_count
+
+```rust
+pub fn get_hospital_request_history(
+    env: Env,
+    hospital_id: Address,
+    page: u32,
+    page_size: u32,
+) -> Result<Vec<BloodRequest>, ContractError>
+pub fn get_hospital_request_count(env: Env, hospital_id: Address) -> Result<u32, ContractError>
+```
+
+Every request the hospital has created, in creation order and with its current status: open, fulfilled, cancelled, expired or rejected. It is backed by an append-only index with one storage entry per request, so a page reads only `page_size` entries. `page` is zero-indexed and `page_size` is capped at 50. `get_hospital_request_count` returns the total, for pagination.
+
+Requests created before this index was introduced are not included.
+
+---
+
+### assign_rider
+
+```rust
+pub fn assign_rider(
+    env: Env,
+    caller: Address,
+    request_id: u64,
+    rider: Address,
+) -> Result<(), ContractError>
+```
+
+Admin-only (`caller` must be the admin). Assigns an authorized rider to an `Approved` request. Only that rider can then move it to `InProgress`.
+
+---
+
+### get_request_rider
+
+```rust
+pub fn get_request_rider(env: Env, request_id: u64) -> Option<Address>
+```
+
+Returns the rider assigned to the request via `assign_rider`, or `None` if no rider has been assigned. Read-only accessor used by the identity contract to authorize delivery verification.
 
 ---
 
@@ -282,6 +379,10 @@ pub struct RequestHistoryEntry {
 | `DataKey::Metadata` | Instance | `ContractMetadata` | Contract name and version |
 | `DataKey::AuthorizedHospital(Address)` | Persistent | `bool` | Hospital authorization flag |
 | `DataKey::Request(id)` | Persistent | `BloodRequest` | Full request record including history |
+| `DataKey::HospitalRequestIds(Address)` | Persistent | `Vec<u64>` | Hospital's open request IDs (pruned on terminal transitions) |
+| `DataKey::HospitalRequestCount(Address)` | Persistent | `u32` | Number of requests the hospital has ever created |
+| `DataKey::HospitalRequestAt(Address, u32)` | Persistent | `u64` | Request ID at a position in the hospital's append-only history |
+| `DataKey::CoordinatorContract` | Instance | `Address` | Coordinator trusted to call `update_status_by_contract` |
 
 ## Error codes
 
@@ -297,3 +398,6 @@ pub struct RequestHistoryEntry {
 | `InvalidQuantity` | quantity_ml is zero or exceeds remaining |
 | `InvalidReason` | Reason string is empty |
 | `InvalidTimestamp` | required_by_timestamp is in the past |
+| `InventoryReleaseFailed` (323) | Inventory refused to release the request's reservation (e.g. inventory paused); the transition was not applied |
+| `RequestNotExpired` (324) | `expire_request` called before `required_by_timestamp` passed |
+| `CoordinatorContractNotSet` (325) | `update_status_by_contract` called before `set_coordinator_contract` |

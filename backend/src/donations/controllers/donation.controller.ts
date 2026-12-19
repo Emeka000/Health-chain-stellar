@@ -5,18 +5,7 @@ import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { DonationService } from '../services/donation.service';
 import { PledgeService } from '../services/pledge.service';
 import { DonationEntity } from '../entities/donation.entity';
-import { DonationAsset } from '../enums/donation.enum';
-
-export class CreateDonationDto {
-  amount: number;
-  payerAddress: string;
-  recipientId: string;
-  asset?: DonationAsset;
-}
-
-export class ConfirmDonationDto {
-  transactionHash: string;
-}
+import { CreateDonationDto, ConfirmDonationDto } from '../dto';
 
 @ApiTags('donations')
 @Controller('donations')
@@ -63,8 +52,9 @@ export class DonationController {
   }
 
   @Get(':id')
+  @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Retrieve specific donation details' })
-  async findOne(@Param('id') id: string) {
-    return this.donationService.getDonationById(id);
+  async findOne(@Param('id') id: string, @Request() req: any) {
+    return this.donationService.getDonationById(id, req.user?.id);
   }
 }

@@ -9,6 +9,32 @@ use soroban_sdk::{
     vec, Address, BytesN, Env, String, Symbol, TryFromVal,
 };
 
+/// Registers a requests contract, initializes it, wires it into the identity
+/// contract and creates request `request_id` so `verify_delivery`'s cross-check
+/// against the requests contract succeeds.
+fn wire_requests_contract(
+    env: &Env,
+    client: &IdentityContractClient<'_>,
+    admin: &Address,
+    request_id: u64,
+) {
+    let requests_id = env.register(RequestContract, ());
+    let requests_client = RequestContractClient::new(env, &requests_id);
+    requests_client.initialize(admin, &requests_id);
+    client.set_requests_contract(admin, &requests_id);
+
+    let requester = Address::generate(env);
+    let created = requests_client.create_request(
+        &requester,
+        &BloodType::APositive,
+        &BloodComponent::WholeBlood,
+        &450u32,
+        &Urgency::Urgent,
+        &1_600u64,
+    );
+    assert_eq!(created, request_id);
+}
+
 // ---------------------------------------------------------------------------
 // IdentityContract tests
 // ---------------------------------------------------------------------------
@@ -620,6 +646,9 @@ fn setup_fulfilled_request(
     hospital: &Address,
     request_client: &RequestContractClient<'_>,
 ) -> u64 {
+    // The requests contract no longer authorizes its admin as a hospital
+    // implicitly (#1813), so grant the role explicitly.
+    request_client.authorize_hospital(hospital);
     let request_id = request_client.create_request(
         hospital,
         &BloodType::APositive,
@@ -1050,32 +1079,92 @@ fn test_revoke_badge_not_found() {
 // Delivery verification tests
 // ---------------------------------------------------------------------------
 
-#[test]
-fn test_verify_delivery() {
+/// Wires an identity contract and a requests contract together, registers the
+/// blood bank org, and returns everything needed to drive delivery proofs.
+fn setup_delivery_env<'a>(
+    license: &str,
+) -> (
+    Env,
+    IdentityContractClient<'a>,
+    RequestContractClient<'a>,
+    Address,
+    Address,
+    Address,
+) {
     let env = Env::default();
     env.mock_all_auths();
 
     let contract_id = env.register(IdentityContract, ());
     let client = IdentityContractClient::new(&env, &contract_id);
+    let requests_id = env.register(RequestContract, ());
+    let requests_client = RequestContractClient::new(&env, &requests_id);
 
-    let owner = Address::generate(&env);
+    let admin = Address::generate(&env);
+    client.initialize(&admin);
+    client.set_requests_contract(&admin, &requests_id);
+    requests_client.initialize(&admin, &requests_id);
+
+    let bank = Address::generate(&env);
     let loc = BytesN::from_array(&env, &[0u8; 32]);
     client.register_organization(
-        &owner,
+        &bank,
         &OrgType::BloodBank,
         &String::from_str(&env, "Bank"),
-        &String::from_str(&env, "DEL001"),
+        &String::from_str(&env, license),
         &loc,
         &vec![&env],
     );
 
-    // The recipient verifying their own delivery is an authorized path.
     let recipient = Address::generate(&env);
 
-    client.verify_delivery(&recipient, &1_u64, &owner, &recipient, &500_u32, &true);
+    (env, client, requests_client, admin, bank, recipient)
+}
 
-    let proof = client.get_delivery(&1_u64).unwrap();
-    assert_eq!(proof.request_id, 1);
+/// Creates a request for `recipient`, marks it Approved, and records `bank` as
+/// the fulfilling org. The request is left in `Approved` so callers can drive
+/// it to whatever status they need.
+fn create_approved_request(
+    env: &Env,
+    requests_client: &RequestContractClient<'_>,
+    recipient: &Address,
+    bank: &Address,
+) -> u64 {
+    let request_id = requests_client.create_request(
+        recipient,
+        &BloodType::APositive,
+        &BloodComponent::WholeBlood,
+        &450u32,
+        &Urgency::Urgent,
+        &1_600u64,
+    );
+    requests_client.update_request_status(
+        recipient,
+        &request_id,
+        &RequestStatus::Approved,
+        &String::from_str(env, "approved"),
+    );
+    requests_client.set_fulfilling_org(recipient, &request_id, bank);
+    request_id
+}
+
+#[test]
+fn test_verify_delivery() {
+    let (env, client, requests_client, _admin, bank, recipient) =
+        setup_delivery_env("DEL001");
+
+    let request_id = create_approved_request(&env, &requests_client, &recipient, &bank);
+    requests_client.update_request_status(
+        &recipient,
+        &request_id,
+        &RequestStatus::InProgress,
+        &String::from_str(&env, "in progress"),
+    );
+
+    // The recipient verifying their own delivery is an authorized path.
+    client.verify_delivery(&recipient, &request_id, &bank, &recipient, &500_u32, &true);
+
+    let proof = client.get_delivery(&request_id).unwrap();
+    assert_eq!(proof.request_id, request_id);
     assert_eq!(proof.quantity_delivered, 500);
     assert!(proof.temperature_ok);
     assert!(proof.verified);
@@ -1083,6 +1172,193 @@ fn test_verify_delivery() {
 
 #[test]
 fn test_verify_delivery_authorized_rider() {
+    let (env, client, requests_client, admin, bank, recipient) =
+        setup_delivery_env("DEL005");
+
+    let request_id = create_approved_request(&env, &requests_client, &recipient, &bank);
+    requests_client.update_request_status(
+        &recipient,
+        &request_id,
+        &RequestStatus::InProgress,
+        &String::from_str(&env, "in progress"),
+    );
+
+    // The rider actually assigned to this request.
+    let rider = Address::generate(&env);
+    client.grant_role(&admin, &rider, &Role::Rider);
+    requests_client.assign_rider(&recipient, &request_id, &rider);
+
+    client.verify_delivery(&rider, &request_id, &bank, &recipient, &500_u32, &true);
+
+    let proof = client.get_delivery(&request_id).unwrap();
+    assert!(proof.verified);
+}
+
+#[test]
+fn test_verify_delivery_unauthorized_verifier_rejected() {
+    let (env, client, requests_client, admin, bank, recipient) =
+        setup_delivery_env("DEL006");
+
+    let request_id = create_approved_request(&env, &requests_client, &recipient, &bank);
+    requests_client.update_request_status(
+        &recipient,
+        &request_id,
+        &RequestStatus::InProgress,
+        &String::from_str(&env, "in progress"),
+    );
+
+    // A rider with the contract-wide Rider role who is NOT assigned to this
+    // request must not be able to record its proof.
+    let unassigned_rider = Address::generate(&env);
+    client.grant_role(&admin, &unassigned_rider, &Role::Rider);
+
+    let result = client.try_verify_delivery(
+        &unassigned_rider,
+        &request_id,
+        &bank,
+        &recipient,
+        &500_u32,
+        &true,
+    );
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert!(client.get_delivery(&request_id).is_none());
+
+    // Neither a Rider, the recipient, nor the org itself.
+    let stranger = Address::generate(&env);
+    let result =
+        client.try_verify_delivery(&stranger, &request_id, &bank, &recipient, &500_u32, &true);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert!(client.get_delivery(&request_id).is_none());
+}
+
+#[test]
+fn test_verify_delivery_rejects_wrong_request_status() {
+    let (env, client, requests_client, _admin, bank, recipient) =
+        setup_delivery_env("DEL008");
+
+    // Approved: fulfilling org is set but the request has not started.
+    let approved_id = create_approved_request(&env, &requests_client, &recipient, &bank);
+    let result =
+        client.try_verify_delivery(&recipient, &approved_id, &bank, &recipient, &500_u32, &true);
+    assert_eq!(result, Err(Ok(Error::InvalidDeliveryProof)));
+    assert!(client.get_delivery(&approved_id).is_none());
+
+    // Cancelled.
+    let cancelled_id = create_approved_request(&env, &requests_client, &recipient, &bank);
+    requests_client.update_request_status(
+        &recipient,
+        &cancelled_id,
+        &RequestStatus::Cancelled,
+        &String::from_str(&env, "cancelled"),
+    );
+    let result = client.try_verify_delivery(
+        &recipient,
+        &cancelled_id,
+        &bank,
+        &recipient,
+        &500_u32,
+        &true,
+    );
+    assert_eq!(result, Err(Ok(Error::InvalidDeliveryProof)));
+    assert!(client.get_delivery(&cancelled_id).is_none());
+
+    // Rejected.
+    let rejected_id = create_approved_request(&env, &requests_client, &recipient, &bank);
+    requests_client.update_request_status(
+        &recipient,
+        &rejected_id,
+        &RequestStatus::Rejected,
+        &String::from_str(&env, "rejected"),
+    );
+    let result = client.try_verify_delivery(
+        &recipient,
+        &rejected_id,
+        &bank,
+        &recipient,
+        &500_u32,
+        &true,
+    );
+    assert_eq!(result, Err(Ok(Error::InvalidDeliveryProof)));
+    assert!(client.get_delivery(&rejected_id).is_none());
+}
+
+#[test]
+fn test_correct_delivery_proof_keeps_history() {
+    let (env, client, requests_client, admin, bank, recipient) =
+        setup_delivery_env("DEL009");
+
+    let request_id = create_approved_request(&env, &requests_client, &recipient, &bank);
+    requests_client.update_request_status(
+        &recipient,
+        &request_id,
+        &RequestStatus::InProgress,
+        &String::from_str(&env, "in progress"),
+    );
+
+    // A griefer locks in a non-compliant proof.
+    client.verify_delivery(&recipient, &request_id, &bank, &recipient, &500_u32, &false);
+    let original = client.get_delivery(&request_id).unwrap();
+    assert!(!original.temperature_ok);
+
+    // Admin corrects it.
+    client.correct_delivery_proof(&admin, &request_id, &bank, &recipient, &450_u32, &true);
+
+    let corrected = client.get_delivery(&request_id).unwrap();
+    assert_eq!(corrected.quantity_delivered, 450);
+    assert!(corrected.temperature_ok);
+
+    // The original proof stays auditable in history.
+    let history = client.get_delivery_history(&request_id);
+    assert_eq!(history.len(), 2);
+    let first = history.get(0).unwrap();
+    assert_eq!(first.quantity_delivered, 500);
+    assert!(!first.temperature_ok);
+    let second = history.get(1).unwrap();
+    assert_eq!(second.quantity_delivered, 450);
+    assert!(second.temperature_ok);
+
+    // An event records the correction.
+    let events = env.events().all();
+    let mut found = false;
+    for (_, topics, _) in events.iter() {
+        if let Some(topic) = topics.get(topics.len() - 1) {
+            let symbol: Symbol = TryFromVal::try_from_val(&env, &topic).unwrap();
+            if symbol == Symbol::new(&env, "delivery_corrected") {
+                found = true;
+            }
+        }
+    }
+    assert!(found, "delivery_corrected event must be emitted");
+}
+
+#[test]
+fn test_correct_delivery_proof_requires_admin() {
+    let (env, client, requests_client, _admin, bank, recipient) =
+        setup_delivery_env("DEL010");
+
+    let request_id = create_approved_request(&env, &requests_client, &recipient, &bank);
+    requests_client.update_request_status(
+        &recipient,
+        &request_id,
+        &RequestStatus::InProgress,
+        &String::from_str(&env, "in progress"),
+    );
+    client.verify_delivery(&recipient, &request_id, &bank, &recipient, &500_u32, &true);
+
+    let stranger = Address::generate(&env);
+    let result = client.try_correct_delivery_proof(
+        &stranger,
+        &request_id,
+        &bank,
+        &recipient,
+        &450_u32,
+        &false,
+    );
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+}
+
+#[test]
+fn test_verify_delivery_prevents_overwrite() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -1098,67 +1374,12 @@ fn test_verify_delivery_authorized_rider() {
         &owner,
         &OrgType::BloodBank,
         &String::from_str(&env, "Bank"),
-        &String::from_str(&env, "DEL005"),
-        &loc,
-        &vec![&env],
-    );
-
-    let rider = Address::generate(&env);
-    client.grant_role(&admin, &rider, &Role::Rider);
-    let recipient = Address::generate(&env);
-
-    client.verify_delivery(&rider, &1_u64, &owner, &recipient, &500_u32, &true);
-
-    let proof = client.get_delivery(&1_u64).unwrap();
-    assert!(proof.verified);
-}
-
-#[test]
-fn test_verify_delivery_unauthorized_verifier_rejected() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let contract_id = env.register(IdentityContract, ());
-    let client = IdentityContractClient::new(&env, &contract_id);
-
-    let owner = Address::generate(&env);
-    let loc = BytesN::from_array(&env, &[0u8; 32]);
-    client.register_organization(
-        &owner,
-        &OrgType::BloodBank,
-        &String::from_str(&env, "Bank"),
-        &String::from_str(&env, "DEL006"),
-        &loc,
-        &vec![&env],
-    );
-
-    // Neither a Rider, the recipient, nor the org itself.
-    let stranger = Address::generate(&env);
-    let recipient = Address::generate(&env);
-
-    let result = client.try_verify_delivery(&stranger, &1_u64, &owner, &recipient, &500_u32, &true);
-    assert_eq!(result, Err(Ok(Error::Unauthorized)));
-    assert!(client.get_delivery(&1_u64).is_none());
-}
-
-#[test]
-fn test_verify_delivery_prevents_overwrite() {
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let contract_id = env.register(IdentityContract, ());
-    let client = IdentityContractClient::new(&env, &contract_id);
-
-    let owner = Address::generate(&env);
-    let loc = BytesN::from_array(&env, &[0u8; 32]);
-    client.register_organization(
-        &owner,
-        &OrgType::BloodBank,
-        &String::from_str(&env, "Bank"),
         &String::from_str(&env, "DEL007"),
         &loc,
         &vec![&env],
     );
+
+    wire_requests_contract(&env, &client, &admin, 1);
 
     let recipient = Address::generate(&env);
     client.verify_delivery(&recipient, &1_u64, &owner, &recipient, &500_u32, &true);
@@ -1267,7 +1488,7 @@ fn test_get_top_rated_organizations() {
 }
 
 // ---------------------------------------------------------------------------
-// AccessControlContract tests (unchanged logic, updated role variants)
+// IdentityContract role-expiry and revocation tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1276,16 +1497,16 @@ fn test_grant_and_has_role() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
-    client.grant_role_with_expiry(&address, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &None);
 
-    assert!(client.ac_has_role(&address, &Role::Admin));
-    assert!(!client.ac_has_role(&address, &Role::Hospital));
+    assert!(client.has_role(&address, &Role::Admin));
+    assert!(!client.has_role(&address, &Role::Hospital));
 }
 
 #[test]
@@ -1294,17 +1515,17 @@ fn test_revoke_role() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
-    client.grant_role_with_expiry(&address, &Role::Donor, &None);
-    assert!(client.ac_has_role(&address, &Role::Donor));
+    client.grant_role_with_expiry(&admin, &address, &Role::Donor, &None);
+    assert!(client.has_role(&address, &Role::Donor));
 
-    client.revoke_role(&address, &Role::Donor);
-    assert!(!client.ac_has_role(&address, &Role::Donor));
+    client.revoke_role(&admin, &address, &Role::Donor);
+    assert!(!client.has_role(&address, &Role::Donor));
 }
 
 #[test]
@@ -1313,19 +1534,19 @@ fn test_multiple_roles_single_entry() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
-    client.grant_role_with_expiry(&address, &Role::Admin, &None);
-    client.grant_role_with_expiry(&address, &Role::Hospital, &None);
-    client.grant_role_with_expiry(&address, &Role::Donor, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Donor, &None);
 
-    assert!(client.ac_has_role(&address, &Role::Admin));
-    assert!(client.ac_has_role(&address, &Role::Hospital));
-    assert!(client.ac_has_role(&address, &Role::Donor));
+    assert!(client.has_role(&address, &Role::Admin));
+    assert!(client.has_role(&address, &Role::Hospital));
+    assert!(client.has_role(&address, &Role::Donor));
 
     let roles = client.get_roles(&address);
     assert_eq!(roles.len(), 3);
@@ -1337,14 +1558,14 @@ fn test_no_duplicate_roles() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
-    client.grant_role_with_expiry(&address, &Role::Admin, &None);
-    client.grant_role_with_expiry(&address, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &None);
 
     let roles = client.get_roles(&address);
     assert_eq!(roles.len(), 1);
@@ -1357,15 +1578,15 @@ fn test_roles_sorted() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
-    client.grant_role_with_expiry(&address, &Role::Rider, &None);
-    client.grant_role_with_expiry(&address, &Role::Admin, &None);
-    client.grant_role_with_expiry(&address, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Rider, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Hospital, &None);
 
     let roles = client.get_roles(&address);
 
@@ -1382,9 +1603,9 @@ fn test_role_expiration() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
@@ -1392,14 +1613,14 @@ fn test_role_expiration() {
         li.timestamp = 1000;
     });
 
-    client.grant_role_with_expiry(&address, &Role::Donor, &Some(2000));
-    assert!(client.ac_has_role(&address, &Role::Donor));
+    client.grant_role_with_expiry(&admin, &address, &Role::Donor, &Some(2000));
+    assert!(client.has_role(&address, &Role::Donor));
 
     env.ledger().with_mut(|li| {
         li.timestamp = 2001;
     });
 
-    assert!(!client.ac_has_role(&address, &Role::Donor));
+    assert!(!client.has_role(&address, &Role::Donor));
 
     let roles = client.get_roles(&address);
     assert_eq!(
@@ -1415,9 +1636,9 @@ fn test_get_roles_empty() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
     let roles = client.get_roles(&address);
@@ -1430,21 +1651,21 @@ fn test_revoke_one_of_multiple_roles() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
-    client.grant_role_with_expiry(&address, &Role::Admin, &None);
-    client.grant_role_with_expiry(&address, &Role::Hospital, &None);
-    client.grant_role_with_expiry(&address, &Role::Donor, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Donor, &None);
 
-    client.revoke_role(&address, &Role::Hospital);
+    client.revoke_role(&admin, &address, &Role::Hospital);
 
-    assert!(client.ac_has_role(&address, &Role::Admin));
-    assert!(!client.ac_has_role(&address, &Role::Hospital));
-    assert!(client.ac_has_role(&address, &Role::Donor));
+    assert!(client.has_role(&address, &Role::Admin));
+    assert!(!client.has_role(&address, &Role::Hospital));
+    assert!(client.has_role(&address, &Role::Donor));
 
     let roles = client.get_roles(&address);
     assert_eq!(roles.len(), 2);
@@ -1456,9 +1677,9 @@ fn test_storage_benchmark_comparison() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let addr1 = Address::generate(&env);
     let addr2 = Address::generate(&env);
@@ -1466,20 +1687,20 @@ fn test_storage_benchmark_comparison() {
     let addr4 = Address::generate(&env);
     let addr5 = Address::generate(&env);
 
-    client.grant_role_with_expiry(&addr1, &Role::Admin, &None);
-    client.grant_role_with_expiry(&addr1, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &addr1, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &addr1, &Role::Hospital, &None);
 
-    client.grant_role_with_expiry(&addr2, &Role::Donor, &None);
-    client.grant_role_with_expiry(&addr2, &Role::Rider, &None);
+    client.grant_role_with_expiry(&admin, &addr2, &Role::Donor, &None);
+    client.grant_role_with_expiry(&admin, &addr2, &Role::Rider, &None);
 
-    client.grant_role_with_expiry(&addr3, &Role::BloodBank, &None);
-    client.grant_role_with_expiry(&addr3, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &addr3, &Role::BloodBank, &None);
+    client.grant_role_with_expiry(&admin, &addr3, &Role::Admin, &None);
 
-    client.grant_role_with_expiry(&addr4, &Role::Hospital, &None);
-    client.grant_role_with_expiry(&addr4, &Role::Donor, &None);
+    client.grant_role_with_expiry(&admin, &addr4, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &addr4, &Role::Donor, &None);
 
-    client.grant_role_with_expiry(&addr5, &Role::Rider, &None);
-    client.grant_role_with_expiry(&addr5, &Role::BloodBank, &None);
+    client.grant_role_with_expiry(&admin, &addr5, &Role::Rider, &None);
+    client.grant_role_with_expiry(&admin, &addr5, &Role::BloodBank, &None);
 
     let mut storage_entry_count = 0;
     if !client.get_roles(&addr1).is_empty() {
@@ -1500,10 +1721,10 @@ fn test_storage_benchmark_comparison() {
 
     assert_eq!(storage_entry_count, 5);
 
-    assert!(client.ac_has_role(&addr1, &Role::Admin));
-    assert!(client.ac_has_role(&addr1, &Role::Hospital));
-    assert!(client.ac_has_role(&addr2, &Role::Donor));
-    assert!(client.ac_has_role(&addr3, &Role::BloodBank));
+    assert!(client.has_role(&addr1, &Role::Admin));
+    assert!(client.has_role(&addr1, &Role::Hospital));
+    assert!(client.has_role(&addr2, &Role::Donor));
+    assert!(client.has_role(&addr3, &Role::BloodBank));
 }
 
 #[test]
@@ -1512,9 +1733,9 @@ fn test_role_grant_metadata() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
@@ -1522,7 +1743,7 @@ fn test_role_grant_metadata() {
         li.timestamp = 5000;
     });
 
-    client.grant_role_with_expiry(&address, &Role::Hospital, &Some(10000));
+    client.grant_role_with_expiry(&admin, &address, &Role::Hospital, &Some(10000));
 
     let roles = client.get_roles(&address);
     assert_eq!(roles.len(), 1);
@@ -1539,9 +1760,9 @@ fn test_lazy_deletion_in_has_role() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
@@ -1549,7 +1770,7 @@ fn test_lazy_deletion_in_has_role() {
         li.timestamp = 1000;
     });
 
-    client.grant_role_with_expiry(&address, &Role::Donor, &Some(2000));
+    client.grant_role_with_expiry(&admin, &address, &Role::Donor, &Some(2000));
 
     let roles_before = client.get_roles(&address);
     assert_eq!(roles_before.len(), 1);
@@ -1558,7 +1779,7 @@ fn test_lazy_deletion_in_has_role() {
         li.timestamp = 2001;
     });
 
-    assert!(!client.ac_has_role(&address, &Role::Donor));
+    assert!(!client.has_role(&address, &Role::Donor));
 
     let roles_after = client.get_roles(&address);
     assert_eq!(
@@ -1574,9 +1795,9 @@ fn test_lazy_deletion_preserves_other_roles() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
@@ -1584,20 +1805,20 @@ fn test_lazy_deletion_preserves_other_roles() {
         li.timestamp = 1000;
     });
 
-    client.grant_role_with_expiry(&address, &Role::Donor, &Some(2000));
-    client.grant_role_with_expiry(&address, &Role::Admin, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Donor, &Some(2000));
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &None);
 
     env.ledger().with_mut(|li| {
         li.timestamp = 2001;
     });
 
-    assert!(!client.ac_has_role(&address, &Role::Donor));
+    assert!(!client.has_role(&address, &Role::Donor));
 
     let roles = client.get_roles(&address);
     assert_eq!(roles.len(), 1);
     assert_eq!(roles.get(0).unwrap().role, Role::Admin);
 
-    assert!(client.ac_has_role(&address, &Role::Admin));
+    assert!(client.has_role(&address, &Role::Admin));
 }
 
 #[test]
@@ -1606,9 +1827,9 @@ fn test_cleanup_expired_roles_basic() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
@@ -1616,23 +1837,23 @@ fn test_cleanup_expired_roles_basic() {
         li.timestamp = 1000;
     });
 
-    client.grant_role_with_expiry(&address, &Role::Donor, &Some(2000));
-    client.grant_role_with_expiry(&address, &Role::Rider, &Some(3000));
-    client.grant_role_with_expiry(&address, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Donor, &Some(2000));
+    client.grant_role_with_expiry(&admin, &address, &Role::Rider, &Some(3000));
+    client.grant_role_with_expiry(&admin, &address, &Role::Hospital, &None);
 
     env.ledger().with_mut(|li| {
         li.timestamp = 2500;
     });
 
-    let removed = client.cleanup_expired_roles(&address);
+    let removed = client.cleanup_expired_roles(&admin, &address);
     assert_eq!(removed, 1, "Should have removed 1 expired role");
 
     let roles = client.get_roles(&address);
     assert_eq!(roles.len(), 2);
 
-    assert!(!client.ac_has_role(&address, &Role::Donor));
-    assert!(client.ac_has_role(&address, &Role::Rider));
-    assert!(client.ac_has_role(&address, &Role::Hospital));
+    assert!(!client.has_role(&address, &Role::Donor));
+    assert!(client.has_role(&address, &Role::Rider));
+    assert!(client.has_role(&address, &Role::Hospital));
 }
 
 #[test]
@@ -1641,9 +1862,9 @@ fn test_cleanup_expired_roles_removes_all_when_all_expired() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
@@ -1651,9 +1872,9 @@ fn test_cleanup_expired_roles_removes_all_when_all_expired() {
         li.timestamp = 1000;
     });
 
-    client.grant_role_with_expiry(&address, &Role::Admin, &Some(2000));
-    client.grant_role_with_expiry(&address, &Role::Hospital, &Some(2500));
-    client.grant_role_with_expiry(&address, &Role::Donor, &Some(3000));
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &Some(2000));
+    client.grant_role_with_expiry(&admin, &address, &Role::Hospital, &Some(2500));
+    client.grant_role_with_expiry(&admin, &address, &Role::Donor, &Some(3000));
 
     assert_eq!(client.get_roles(&address).len(), 3);
 
@@ -1661,7 +1882,7 @@ fn test_cleanup_expired_roles_removes_all_when_all_expired() {
         li.timestamp = 4000;
     });
 
-    let removed = client.cleanup_expired_roles(&address);
+    let removed = client.cleanup_expired_roles(&admin, &address);
     assert_eq!(removed, 3);
 
     let roles = client.get_roles(&address);
@@ -1674,12 +1895,12 @@ fn test_cleanup_expired_roles_no_roles() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
-    let removed = client.cleanup_expired_roles(&address);
+    let removed = client.cleanup_expired_roles(&admin, &address);
     assert_eq!(removed, 0);
 }
 
@@ -1689,9 +1910,9 @@ fn test_cleanup_expired_roles_none_expired() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     let address = Address::generate(&env);
 
@@ -1699,10 +1920,10 @@ fn test_cleanup_expired_roles_none_expired() {
         li.timestamp = 1000;
     });
 
-    client.grant_role_with_expiry(&address, &Role::Admin, &Some(5000));
-    client.grant_role_with_expiry(&address, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &address, &Role::Admin, &Some(5000));
+    client.grant_role_with_expiry(&admin, &address, &Role::Hospital, &None);
 
-    let removed = client.cleanup_expired_roles(&address);
+    let removed = client.cleanup_expired_roles(&admin, &address);
     assert_eq!(removed, 0);
 
     let roles = client.get_roles(&address);
@@ -1710,28 +1931,33 @@ fn test_cleanup_expired_roles_none_expired() {
 }
 
 #[test]
-#[should_panic(expected = "Already initialized")]
 fn test_already_initialized() {
     let env = Env::default();
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
+    assert_eq!(
+        client.try_initialize(&admin),
+        Err(Ok(Error::AlreadyInitialized))
+    );
 }
 
 #[test]
-#[should_panic(expected = "Not initialized")]
 fn test_not_initialized() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
     let address = Address::generate(&env);
-    client.grant_role_with_expiry(&address, &Role::Admin, &None);
+    assert_eq!(
+        client.try_grant_role_with_expiry(&admin, &address, &Role::Admin, &None),
+        Err(Ok(Error::Unauthorized))
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1750,13 +1976,13 @@ fn test_attack_self_grant_rider_to_admin_must_fail() {
     let admin = Address::generate(&env);
     let rider = Address::generate(&env);
 
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     // Give rider the Rider role legitimately.
-    client.grant_role_with_expiry(&rider, &Role::Rider, &None);
-    assert!(client.ac_has_role(&rider, &Role::Rider));
+    client.grant_role_with_expiry(&admin, &rider, &Role::Rider, &None);
+    assert!(client.has_role(&rider, &Role::Rider));
 
     // Now simulate the rider trying to grant themselves Admin.
     // We do NOT mock admin auth — only rider auth is present.
@@ -1766,11 +1992,11 @@ fn test_attack_self_grant_rider_to_admin_must_fail() {
     // Attempt: rider calls grant_role_with_expiry for themselves as Admin.
     // The contract reads the stored admin and calls admin.require_auth(),
     // which will fail because the rider is not the admin.
-    let result = client.try_grant_role_with_expiry(&rider, &Role::Admin, &None);
+    let result = client.try_grant_role_with_expiry(&rider, &rider, &Role::Admin, &None);
     // Must fail — rider is not the admin.
     assert!(result.is_err(), "Self-grant attack must be rejected");
     // Admin role must NOT have been granted.
-    assert!(!client.ac_has_role(&rider, &Role::Admin));
+    assert!(!client.has_role(&rider, &Role::Admin));
 }
 
 /// Attack: A Hospital address calls a function that requires Admin role.
@@ -1784,19 +2010,19 @@ fn test_attack_role_spoofing_hospital_calls_admin_function_must_fail() {
     let hospital = Address::generate(&env);
     let victim = Address::generate(&env);
 
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     // Hospital has Hospital role, not Admin.
-    client.grant_role_with_expiry(&hospital, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &hospital, &Role::Hospital, &None);
 
-    // Hospital attempts to grant Admin to itself by calling grant_role_with_expiry.
+    // Hospital attempts to grant Admin to victim by calling grant_role_with_expiry.
     // The contract must reject because hospital != stored admin.
     env.set_auths(&[]);
-    let result = client.try_grant_role_with_expiry(&victim, &Role::Admin, &None);
+    let result = client.try_grant_role_with_expiry(&hospital, &victim, &Role::Admin, &None);
     assert!(result.is_err(), "Role spoofing attack must be rejected");
-    assert!(!client.ac_has_role(&victim, &Role::Admin));
+    assert!(!client.has_role(&victim, &Role::Admin));
 }
 
 /// Attack: An address with an expired role attempts to use it.
@@ -1809,22 +2035,22 @@ fn test_attack_expired_role_reuse_must_fail() {
     let admin = Address::generate(&env);
     let blood_bank_admin = Address::generate(&env);
 
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     env.ledger().with_mut(|l| l.timestamp = 1_000);
 
     // Grant BloodBank role with expiry at t=2000.
-    client.grant_role_with_expiry(&blood_bank_admin, &Role::BloodBank, &Some(2_000));
-    assert!(client.ac_has_role(&blood_bank_admin, &Role::BloodBank));
+    client.grant_role_with_expiry(&admin, &blood_bank_admin, &Role::BloodBank, &Some(2_000));
+    assert!(client.has_role(&blood_bank_admin, &Role::BloodBank));
 
     // Advance time past expiry.
     env.ledger().with_mut(|l| l.timestamp = 2_001);
 
     // Expired role must not be recognized.
     assert!(
-        !client.ac_has_role(&blood_bank_admin, &Role::BloodBank),
+        !client.has_role(&blood_bank_admin, &Role::BloodBank),
         "Expired BloodBank role must not be usable after expiry"
     );
 }
@@ -1839,19 +2065,19 @@ fn test_attack_revoked_role_immediate_reuse_must_fail() {
     let admin = Address::generate(&env);
     let attacker = Address::generate(&env);
 
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
-    client.grant_role_with_expiry(&attacker, &Role::Donor, &None);
-    assert!(client.ac_has_role(&attacker, &Role::Donor));
+    client.grant_role_with_expiry(&admin, &attacker, &Role::Donor, &None);
+    assert!(client.has_role(&attacker, &Role::Donor));
 
     // Revoke the role.
-    client.revoke_role(&attacker, &Role::Donor);
+    client.revoke_role(&admin, &attacker, &Role::Donor);
 
     // Immediate reuse attempt — must fail.
     assert!(
-        !client.ac_has_role(&attacker, &Role::Donor),
+        !client.has_role(&attacker, &Role::Donor),
         "Revoked role must not be usable in the same transaction"
     );
 }
@@ -1865,21 +2091,22 @@ fn test_attack_nomination_hijack_unauthorized_must_fail() {
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
-    let _attacker = Address::generate(&env);
+    let attacker = Address::generate(&env);
     let fake_nominee = Address::generate(&env);
 
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     // Attacker (not admin) tries to grant Admin to fake_nominee.
     env.set_auths(&[]);
-    let result = client.try_grant_role_with_expiry(&fake_nominee, &Role::Admin, &None);
+    let result =
+        client.try_grant_role_with_expiry(&attacker, &fake_nominee, &Role::Admin, &None);
     assert!(
         result.is_err(),
         "Nomination hijack by unauthorized address must be rejected"
     );
-    assert!(!client.ac_has_role(&fake_nominee, &Role::Admin));
+    assert!(!client.has_role(&fake_nominee, &Role::Admin));
 }
 
 /// Attack: BloodBank("BANK_001") attempts to grant a role under a different
@@ -1894,27 +2121,27 @@ fn test_attack_scoped_role_cross_contamination_must_fail() {
     let bank_001 = Address::generate(&env);
     let bank_002 = Address::generate(&env);
 
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
     // bank_001 has BloodBank role.
-    client.grant_role_with_expiry(&bank_001, &Role::BloodBank, &None);
+    client.grant_role_with_expiry(&admin, &bank_001, &Role::BloodBank, &None);
 
     // bank_001 attempts to grant BloodBank role to bank_002 (cross-contamination).
     // Only admin can call grant_role_with_expiry.
     env.set_auths(&[]);
-    let result = client.try_grant_role_with_expiry(&bank_002, &Role::BloodBank, &None);
+    let result =
+        client.try_grant_role_with_expiry(&bank_001, &bank_002, &Role::BloodBank, &None);
     assert!(
         result.is_err(),
         "Cross-bank role grant must be rejected — only admin may grant roles"
     );
-    assert!(!client.ac_has_role(&bank_002, &Role::BloodBank));
+    assert!(!client.has_role(&bank_002, &Role::BloodBank));
 }
 
-/// Attack: An authorized address attempts a write operation (grant_role) while
-/// the contract admin key has been cleared (simulating a paused/locked state).
-/// Without an admin, grant_role_with_expiry must panic with "Not initialized".
+/// Attack: An admin attempts a write operation (grant_role) while the contract
+/// is paused. Every state-mutating role function must be rejected.
 #[test]
 fn test_attack_paused_contract_write_must_fail() {
     let env = Env::default();
@@ -1924,23 +2151,17 @@ fn test_attack_paused_contract_write_must_fail() {
     let authorized = Address::generate(&env);
     let target = Address::generate(&env);
 
-    let contract_id = env.register(AccessControlContract, ());
-    let client = AccessControlContractClient::new(&env, &contract_id);
-    client.ac_initialize(&admin);
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    client.initialize(&admin);
 
-    client.grant_role_with_expiry(&authorized, &Role::Hospital, &None);
+    client.grant_role_with_expiry(&admin, &authorized, &Role::Hospital, &None);
 
-    // Simulate pause by removing the admin key from storage.
-    env.as_contract(&contract_id, || {
-        env.storage().persistent().remove(&DataKey::Admin);
-    });
+    client.pause(&admin);
 
-    // Any write operation must now fail because admin key is absent.
-    let result = client.try_grant_role_with_expiry(&target, &Role::Hospital, &None);
-    assert!(
-        result.is_err(),
-        "Write operation on paused (no-admin) contract must be rejected"
-    );
+    // Any write operation must now fail while the contract is paused.
+    let result = client.try_grant_role_with_expiry(&admin, &target, &Role::Hospital, &None);
+    assert_eq!(result, Err(Ok(Error::ContractPaused)));
 }
 
 // ── Circuit breaker tests ─────────────────────────────────────────────────────
@@ -2022,4 +2243,154 @@ fn test_identity_non_admin_cannot_pause() {
     let (env, client, _admin) = setup_identity();
     let attacker = Address::generate(&env);
     client.pause(&attacker);
+}
+
+// ---------------------------------------------------------------------------
+// Upgrade tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_upgrade_by_admin_succeeds() {
+    let (env, client, admin) = setup_identity();
+    let new_wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+
+    client.upgrade(&admin, &new_wasm_hash);
+
+    assert_eq!(client.get_admin(), admin);
+}
+
+#[test]
+fn test_upgrade_by_non_admin_rejected() {
+    let (env, client, _admin) = setup_identity();
+    let attacker = Address::generate(&env);
+    let new_wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+
+    let result = client.try_upgrade(&attacker, &new_wasm_hash);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+}
+
+#[test]
+fn test_upgrade_before_initialize_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(IdentityContract, ());
+    let client = IdentityContractClient::new(&env, &contract_id);
+    let caller = Address::generate(&env);
+    let new_wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+
+    let result = client.try_upgrade(&caller, &new_wasm_hash);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+}
+
+// ---------------------------------------------------------------------------
+// Two-step admin transfer tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_propose_and_accept_admin_transfer() {
+    let (env, client, admin) = setup_identity();
+    let new_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &new_admin);
+    assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+    // Admin is unchanged until the nominee accepts.
+    assert_eq!(client.get_admin(), admin);
+
+    client.accept_admin(&new_admin);
+    assert_eq!(client.get_admin(), new_admin);
+    assert_eq!(client.get_pending_admin(), None);
+}
+
+#[test]
+fn test_propose_admin_by_non_admin_rejected() {
+    let (env, client, _admin) = setup_identity();
+    let attacker = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+
+    let result = client.try_propose_admin(&attacker, &new_admin);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert_eq!(client.get_pending_admin(), None);
+}
+
+#[test]
+fn test_accept_admin_by_wrong_address_rejected() {
+    let (env, client, admin) = setup_identity();
+    let new_admin = Address::generate(&env);
+    let impostor = Address::generate(&env);
+
+    client.propose_admin(&admin, &new_admin);
+
+    let result = client.try_accept_admin(&impostor);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert_eq!(client.get_admin(), admin);
+}
+
+#[test]
+fn test_accept_admin_without_proposal_rejected() {
+    let (env, client, _admin) = setup_identity();
+    let nominee = Address::generate(&env);
+
+    let result = client.try_accept_admin(&nominee);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+}
+
+#[test]
+fn test_propose_admin_emits_event() {
+    let (env, client, admin) = setup_identity();
+    let new_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &new_admin);
+
+    let events = env.events().all();
+    assert!(!events.is_empty());
+    let (_, topics, _) = events.last().unwrap();
+    let event_topic: Symbol =
+        TryFromVal::try_from_val(&env, &topics.get(topics.len() - 1).unwrap()).unwrap();
+    assert_eq!(event_topic, Symbol::new(&env, "admin_proposed"));
+}
+
+#[test]
+fn test_accept_admin_emits_event() {
+    let (env, client, admin) = setup_identity();
+    let new_admin = Address::generate(&env);
+
+    client.propose_admin(&admin, &new_admin);
+    client.accept_admin(&new_admin);
+
+    let events = env.events().all();
+    assert!(!events.is_empty());
+    let (_, topics, _) = events.last().unwrap();
+    let event_topic: Symbol =
+        TryFromVal::try_from_val(&env, &topics.get(topics.len() - 1).unwrap()).unwrap();
+    assert_eq!(event_topic, Symbol::new(&env, "admin_transferred"));
+}
+
+// ── Instance storage TTL ──────────────────────────────────────────────────────
+
+/// Advance the ledger well past the default instance TTL (4096 ledgers in the
+/// test environment) and past the bump threshold, so a contract that never
+/// extends its instance entry would find it archived on the next call.
+fn advance_past_default_instance_ttl(env: &Env) {
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 600_000;
+        li.timestamp += 600_000 * 5;
+    });
+}
+
+#[test]
+fn test_identity_instance_ttl_extended_across_long_ledger_gaps() {
+    let (env, client, admin) = setup_identity();
+
+    advance_past_default_instance_ttl(&env);
+    assert!(client.is_initialized());
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.get_org_counter(), 0);
+
+    advance_past_default_instance_ttl(&env);
+    assert!(!client.is_paused());
+    assert_eq!(client.get_admin(), admin);
+
+    advance_past_default_instance_ttl(&env);
+    assert_eq!(client.get_org_counter(), 0);
+    assert_eq!(client.get_pending_admin(), None);
 }

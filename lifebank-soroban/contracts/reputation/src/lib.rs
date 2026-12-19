@@ -2,7 +2,7 @@
 #![deny(deprecated)]
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env, Vec,
 };
 
 // ── Constants (all arithmetic is integer, scaled ×100 for two decimal places) ──
@@ -12,10 +12,10 @@ const MAX_SCORE: i64 = 10_000;
 const MIN_SCORE: i64 = 0;
 
 /// Weights applied to each score component
-const W_RATING: i64 = 35; // weighted average rating
-const W_COMPLETION: i64 = 25; // completion rate
+const W_RATING: i64 = 40; // weighted average rating
+const W_COMPLETION: i64 = 30; // completion rate
 const W_RESPONSE: i64 = 20; // response time
-const W_CONSISTENCY: i64 = 10; // consistency bonus
+const W_CONSISTENCY: i64 = 10; // consistency bonus (sums with the above to 100)
 
 /// Decay: score loses 1 point per DECAY_PERIOD_SECS of inactivity
 const DECAY_PERIOD_SECS: u64 = 30 * 24 * 3600; // 30 days
@@ -30,8 +30,8 @@ const MAX_FRAUD_PENALTY: i64 = 5_000; // cap total fraud penalty
 
 /// Consistency bonus: awarded when std-dev of ratings is low
 const CONSISTENCY_LOW_STDDEV: i64 = 50; // ×100 → 0.50 stars
-const CONSISTENCY_BONUS_HIGH: i64 = 10_00;
-const CONSISTENCY_BONUS_MED: i64 = 5_00;
+const CONSISTENCY_BONUS_HIGH: i64 = 10_000;
+const CONSISTENCY_BONUS_MED: i64 = 5_000;
 
 /// Penalty points per violation type
 const PENALTY_MINOR: i64 = 5_00;
@@ -180,6 +180,7 @@ pub enum DataKey {
     MinimumInteractions,
     BadgeConfig,
     Paused,
+    PendingAdmin,
 }
 
 // ── Contract events ───────────────────────────────────────────────────────────
@@ -193,6 +194,22 @@ pub struct ReputationInitialized {
 pub struct ReputationUpdated {
     pub entity_id: u64,
     pub score: i64,
+}
+
+#[contractevent(topics = ["admin", "proposed"], data_format = "single-value")]
+pub struct AdminProposed {
+    pub new_admin: Address,
+}
+
+#[contractevent(topics = ["admin", "transferred"], data_format = "vec")]
+pub struct AdminTransferred {
+    pub old_admin: Address,
+    pub new_admin: Address,
+}
+
+#[contractevent(topics = ["upgraded"], data_format = "single-value")]
+pub struct ContractUpgraded {
+    pub new_wasm_hash: BytesN<32>,
 }
 
 // ── Contract ───────────────────────────────────────────────────────────────────
@@ -350,6 +367,60 @@ impl ReputationContract {
             .ok_or(Error::NotInitialized)
     }
 
+    /// Propose a new admin. The current admin must authorize. The transfer
+    /// only takes effect once the proposed address calls `accept_admin`.
+    pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        Self::require_admin_auth(&env, &admin)?;
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &new_admin);
+        Self::extend_instance_ttl(&env);
+        AdminProposed { new_admin }.publish(&env);
+        Ok(())
+    }
+
+    /// Accept a pending admin transfer. Only the proposed address may call.
+    pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        new_admin.require_auth();
+        let pending: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(Error::NotAuthorized)?;
+        if pending != new_admin {
+            return Err(Error::NotAuthorized);
+        }
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        Self::extend_instance_ttl(&env);
+        AdminTransferred {
+            old_admin,
+            new_admin,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Return the pending admin, if a transfer is in progress.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Upgrade the contract WASM. Admin only.
+    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+        Self::require_admin_auth(&env, &admin)?;
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        Self::extend_instance_ttl(&env);
+        ContractUpgraded { new_wasm_hash }.publish(&env);
+        Ok(())
+    }
+
     pub fn get_rating_scale_config(env: Env) -> Result<RatingScaleConfig, Error> {
         env.storage()
             .instance()
@@ -488,7 +559,7 @@ impl ReputationContract {
             }
             input.ratings = trimmed;
         }
-        input.last_active_at = timestamp;
+        input.last_active_at = input.last_active_at.max(timestamp);
 
         env.storage().persistent().set(&input_key, &input);
         env.storage()
@@ -548,7 +619,7 @@ impl ReputationContract {
         }
         input.total_response_secs = input.total_response_secs.saturating_add(response_secs);
         input.response_count = input.response_count.saturating_add(1);
-        input.last_active_at = timestamp;
+        input.last_active_at = input.last_active_at.max(timestamp);
 
         env.storage().persistent().set(&input_key, &input);
         env.storage()
@@ -587,7 +658,7 @@ impl ReputationContract {
             .ok_or(Error::EntityNotFound)?;
 
         input.fraud_flags += 1;
-        input.last_active_at = timestamp;
+        input.last_active_at = input.last_active_at.max(timestamp);
         env.storage().persistent().set(&input_key, &input);
         env.storage()
             .persistent()
@@ -781,9 +852,9 @@ impl ReputationContract {
     ///
     /// Score breakdown (all values ×100):
     ///
-    /// 1. **Weighted rating** (35%): recency-weighted average of rating events,
+    /// 1. **Weighted rating** (40%): recency-weighted average of rating events,
     ///    normalised to 0–100.
-    /// 2. **Completion rate** (25%): `completed / assigned × 100`.
+    /// 2. **Completion rate** (30%): `completed / assigned × 100`.
     /// 3. **Response time** (20%): faster average → higher score (capped at 1 h).
     /// 4. **Consistency bonus** (10%): low std-dev of ratings → bonus.
     /// 5. **Fraud penalty** (10%): deducted per confirmed fraud flag.

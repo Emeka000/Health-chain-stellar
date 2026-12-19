@@ -9,9 +9,11 @@ mod pure_matching {
     use soroban_sdk::Env;
 
     use crate::matching::{
-        compatible_donor_types, is_compatible, score_unit, select_units, sort_by_expiration,
+        compatible_donor_types, compatible_donor_types_for_component, is_compatible,
+        is_compatible_for_component, score_unit, select_units, select_units_for_component,
+        sort_by_expiration,
     };
-    use crate::types::{BloodStatus, BloodType, BloodUnit, MatchKind, Urgency};
+    use crate::types::{BloodComponent, BloodStatus, BloodType, BloodUnit, MatchKind, Urgency};
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -29,6 +31,7 @@ mod pure_matching {
         BloodUnit {
             id,
             blood_type,
+            component: BloodComponent::WholeBlood,
             quantity_ml,
             bank_id: soroban_sdk::Address::generate(env),
             donor_id: None,
@@ -50,6 +53,7 @@ mod pure_matching {
         BloodUnit {
             id,
             blood_type,
+            component: BloodComponent::WholeBlood,
             quantity_ml,
             bank_id: soroban_sdk::Address::generate(env),
             donor_id: None,
@@ -318,6 +322,100 @@ mod pure_matching {
 
         assert_eq!(result.len(), 1);
         assert_eq!(result.get(0).unwrap().unit_id, 2); // oldest first
+    }
+
+    #[test]
+    fn plasma_abo_compatibility_is_reversed() {
+        let env = env();
+        let ab_donors = compatible_donor_types_for_component(
+            &env,
+            BloodType::ABPositive,
+            BloodComponent::Plasma,
+        );
+        assert!(ab_donors.contains(BloodType::ABPositive));
+        assert!(ab_donors.contains(BloodType::ABNegative));
+        assert!(!ab_donors.contains(BloodType::OPositive));
+        assert!(!is_compatible_for_component(
+            BloodType::OPositive,
+            BloodType::ABPositive,
+            BloodComponent::Plasma,
+        ));
+
+        for donor in [
+            BloodType::ONegative,
+            BloodType::OPositive,
+            BloodType::ANegative,
+            BloodType::APositive,
+            BloodType::BNegative,
+            BloodType::BPositive,
+            BloodType::ABNegative,
+            BloodType::ABPositive,
+        ] {
+            assert!(is_compatible_for_component(
+                donor,
+                BloodType::ONegative,
+                BloodComponent::Plasma
+            ));
+        }
+
+        let mut candidates = soroban_sdk::Vec::new(&env);
+        let mut o_plasma = make_unit(&env, 1, BloodType::OPositive, 450, 9000);
+        o_plasma.component = BloodComponent::Plasma;
+        let mut ab_plasma = make_unit(&env, 2, BloodType::ABPositive, 450, 8000);
+        ab_plasma.component = BloodComponent::Plasma;
+        candidates.push_back(o_plasma);
+        candidates.push_back(ab_plasma);
+        let selected = select_units_for_component(
+            &env,
+            candidates,
+            BloodType::ABPositive,
+            BloodComponent::Plasma,
+            Urgency::Routine,
+            450,
+            None,
+            0,
+        );
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected.get(0).unwrap().unit_id, 2);
+    }
+
+    #[test]
+    fn red_cell_compatibility_is_unchanged() {
+        assert!(is_compatible_for_component(
+            BloodType::ONegative,
+            BloodType::ABPositive,
+            BloodComponent::RedCells
+        ));
+        assert!(!is_compatible_for_component(
+            BloodType::ABPositive,
+            BloodType::ONegative,
+            BloodComponent::RedCells
+        ));
+    }
+
+    #[test]
+    fn selection_excludes_units_with_a_different_component() {
+        let env = env();
+        let mut candidates = soroban_sdk::Vec::new(&env);
+        let mut red_cell = make_unit(&env, 1, BloodType::ABPositive, 450, 9000);
+        red_cell.component = BloodComponent::RedCells;
+        let mut plasma = make_unit(&env, 2, BloodType::ABPositive, 450, 8000);
+        plasma.component = BloodComponent::Plasma;
+        candidates.push_back(red_cell);
+        candidates.push_back(plasma);
+
+        let selected = select_units_for_component(
+            &env,
+            candidates,
+            BloodType::ABPositive,
+            BloodComponent::Plasma,
+            Urgency::Routine,
+            450,
+            None,
+            0,
+        );
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected.get(0).unwrap().unit_id, 2);
     }
 
     #[test]
@@ -647,6 +745,86 @@ mod circuit_breaker_tests {
         let attacker = Address::generate(&env);
         client.pause(&attacker);
     }
+
+    #[test]
+    fn test_pause_emits_event() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::{symbol_short, IntoVal};
+
+        let (env, client, admin) = setup();
+        client.pause(&admin);
+
+        let events = env.events().all();
+        let expected = (symbol_short!("paused"), admin.clone()).into_val(&env);
+        assert!(
+            events.iter().any(|(_, topics, _)| topics == expected),
+            "pause should emit a paused event"
+        );
+    }
+
+    #[test]
+    fn test_unpause_emits_event() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::{symbol_short, IntoVal};
+
+        let (env, client, admin) = setup();
+        client.pause(&admin);
+        client.unpause(&admin);
+
+        let events = env.events().all();
+        let expected = (symbol_short!("unpaused"), admin.clone()).into_val(&env);
+        assert!(
+            events.iter().any(|(_, topics, _)| topics == expected),
+            "unpause should emit an unpaused event"
+        );
+    }
+}
+
+/// #1654: the matching contract's instance entries (Admin, InventoryContract,
+/// RequestsContract, Initialized, Paused) must be bumped on every entrypoint so
+/// they never archive. This test advances the ledger past the instance TTL and
+/// then still calls `match_request` successfully.
+#[cfg(test)]
+mod instance_ttl_tests {
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::{Address, Env};
+
+    use crate::{MatchingContract, MatchingContractClient};
+
+    fn setup<'a>() -> (Env, MatchingContractClient<'a>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(MatchingContract, ());
+        let client = MatchingContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        let inventory = Address::generate(&env);
+        let requests = Address::generate(&env);
+        client.initialize(&admin, &inventory, &requests);
+        (env, client, admin)
+    }
+
+    #[test]
+    fn match_request_succeeds_after_ledger_advances_past_instance_ttl() {
+        let (env, client, _admin) = setup();
+
+        // Advance the ledger well past the default instance TTL. Without the
+        // bump_instance_ttl call the instance entries would be archived and
+        // match_request would fail with NotInitialized.
+        env.ledger().with_mut(|li| {
+            li.sequence_number += 10_000_000;
+        });
+
+        // The contract must still be initialized and reachable.
+        assert!(client.is_initialized());
+
+        // match_request will fail on the cross-contract call (no inventory /
+        // requests contracts registered), but it must get past the
+        // initialization and pause checks — i.e. not return NotInitialized.
+        let result = client.try_match_request(&1u64);
+        if let Err(Ok(crate::MatchingError::NotInitialized)) = result {
+            panic!("instance entries archived: match_request returned NotInitialized")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -680,6 +858,7 @@ mod match_request_integration_tests {
         BloodUnit {
             id,
             blood_type,
+            component: BloodComponent::WholeBlood,
             quantity_ml,
             bank_id: Address::generate(env),
             donor_id: None,
@@ -712,7 +891,7 @@ mod match_request_integration_tests {
             fulfilled_quantity_ml: 0,
             reservation_id: None,
             fulfilled_by: None,
-            history: soroban_sdk::Vec::new(env),
+            history_len: 0,
         }
     }
 
@@ -786,11 +965,10 @@ mod match_multiple_requests_integration_tests {
         // an empty input skips the loop entirely and returns Ok(empty).
         let result = client.try_match_multiple_requests(&empty);
         // Empty input: no requests to load, so Ok([]) is expected.
-        match result {
-            Ok(Ok(results)) => assert_eq!(results.len(), 0),
-            // If the contract returns an error for an empty list that is also
-            // acceptable — the important thing is it does not panic.
-            _ => {}
+        // If the contract returns an error for an empty list that is also
+        // acceptable — the important thing is it does not panic.
+        if let Ok(Ok(results)) = result {
+            assert_eq!(results.len(), 0);
         }
     }
 
@@ -806,6 +984,121 @@ mod match_multiple_requests_integration_tests {
         let result = client.try_match_multiple_requests(&ids);
         // A contract error surfaces as Err(Ok(error)) from the generated try_ client.
         assert_eq!(result.err(), Some(Ok(MatchingError::BatchTooLarge)));
+    }
+
+    /// Two Pending requests competing for the same three compatible units
+    /// must never be offered the same unit twice (#1126 / #1755).
+    #[test]
+    fn match_multiple_requests_no_double_allocation() {
+        use crate::{
+            BloodComponent, BloodRequest, BloodStatus, BloodType, BloodUnit, RequestStatus,
+        };
+        use request_contract::{
+            BloodComponent as ReqComponent, BloodType as ReqBloodType, RequestContract,
+            RequestContractClient, Urgency as ReqUrgency,
+        };
+
+        let env = Env::default();
+        env.mock_all_auths();
+
+        // Real requests contract holding the two competing requests.
+        let requests_id = env.register(RequestContract, ());
+        let requests = RequestContractClient::new(&env, &requests_id);
+        requests.initialize(&Address::generate(&env), &Address::generate(&env));
+        let hospital = Address::generate(&env);
+        requests.authorize_hospital(&hospital);
+
+        let now = env.ledger().timestamp();
+        let req_a = requests.create_request(
+            &hospital,
+            &ReqBloodType::APositive,
+            &ReqComponent::WholeBlood,
+            &450u32,
+            &ReqUrgency::Critical,
+            &(now + 3_600),
+        );
+        let req_b = requests.create_request(
+            &hospital,
+            &ReqBloodType::APositive,
+            &ReqComponent::WholeBlood,
+            &450u32,
+            &ReqUrgency::Scheduled,
+            &(now + 7_200),
+        );
+
+        // Inventory contract holding three compatible units.
+        let inventory_id = env.register(inventory_contract::InventoryContract, ());
+        let inventory = inventory_contract::InventoryContractClient::new(&env, &inventory_id);
+        let inventory_admin = Address::generate(&env);
+        inventory.initialize(&inventory_admin);
+        let bank = Address::generate(&env);
+        inventory.authorize_bank(&inventory_admin, &bank, &true);
+        for serial in ["SN-1", "SN-2", "SN-3"] {
+            inventory.register_blood(
+                &bank,
+                &soroban_sdk::String::from_str(&env, serial),
+                &inventory_contract::BloodType::APositive,
+                &450u32,
+                &None,
+            );
+        }
+
+        // Matching contract wired to the two above.
+        let matching_id = env.register(MatchingContract, ());
+        let client = MatchingContractClient::new(&env, &matching_id);
+        client.initialize(&Address::generate(&env), &inventory_id, &requests_id);
+
+        let mut ids: soroban_sdk::Vec<u64> = soroban_sdk::Vec::new(&env);
+        ids.push_back(req_a);
+        ids.push_back(req_b);
+
+        let results = client.match_multiple_requests(&ids);
+        assert_eq!(results.len(), 2);
+
+        // Collect every unit ID assigned across the batch and assert uniqueness.
+        let mut seen: soroban_sdk::Vec<u64> = soroban_sdk::Vec::new(&env);
+        for i in 0..results.len() {
+            let units = results.get(i).unwrap().matched_units;
+            for j in 0..units.len() {
+                let unit_id = units.get(j).unwrap().unit_id;
+                assert!(
+                    !seen.contains(unit_id),
+                    "unit {} allocated to more than one request",
+                    unit_id
+                );
+                seen.push_back(unit_id);
+            }
+        }
+
+        // Sanity: the structs referenced above still mirror the real contracts.
+        let _ = BloodRequest {
+            id: req_a,
+            hospital_id: hospital.clone(),
+            blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
+            quantity_ml: 450,
+            urgency: Urgency::Critical,
+            created_timestamp: now,
+            required_by_timestamp: now + 3_600,
+            status: RequestStatus::Pending,
+            assigned_units: soroban_sdk::Vec::new(&env),
+            fulfilled_quantity_ml: 0,
+            reservation_id: None,
+            fulfilled_by: None,
+            history_len: 0,
+        };
+        let _ = BloodUnit {
+            id: 1,
+            blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
+            quantity_ml: 450,
+            bank_id: bank.clone(),
+            donor_id: None,
+            donation_timestamp: now,
+            expiration_timestamp: now + 86_400 * 30,
+            status: BloodStatus::Available,
+            metadata: soroban_sdk::Map::new(&env),
+        };
     }
 }
 
@@ -844,5 +1137,133 @@ mod request_mirror {
         assert_eq!(mirrored.status, RequestStatus::Pending);
         assert_eq!(mirrored.quantity_ml, 450);
         assert_eq!(mirrored.fulfilled_by, None);
+    }
+}
+
+/// #1806: requests past `required_by_timestamp` must not be matched, whether or
+/// not someone has called the requests contract's `expire_request` yet.
+#[cfg(test)]
+mod overdue_requests {
+    use crate::{MatchingContract, MatchingContractClient, MatchingError};
+    use request_contract::{
+        BloodComponent, BloodType, RequestContract, RequestContractClient, RequestStatus, Urgency,
+    };
+    use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, Address, Env, Vec};
+
+    struct Harness<'a> {
+        env: Env,
+        requests: RequestContractClient<'a>,
+        matching: MatchingContractClient<'a>,
+        hospital: Address,
+    }
+
+    fn setup<'a>() -> Harness<'a> {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(10_000);
+
+        let inventory_id = env.register(inventory_contract::InventoryContract, ());
+        let inventory = inventory_contract::InventoryContractClient::new(&env, &inventory_id);
+        let inventory_admin = Address::generate(&env);
+        inventory.initialize(&inventory_admin);
+        let bank = Address::generate(&env);
+        inventory.authorize_bank(&inventory_admin, &bank, &true);
+        inventory.register_blood(
+            &bank,
+            &soroban_sdk::String::from_str(&env, "SN-OVERDUE-1"),
+            &inventory_contract::BloodType::APositive,
+            &450u32,
+            &None,
+        );
+
+        let requests_id = env.register(RequestContract, ());
+        let requests = RequestContractClient::new(&env, &requests_id);
+        requests.initialize(&Address::generate(&env), &inventory_id);
+        let hospital = Address::generate(&env);
+        requests.authorize_hospital(&hospital);
+
+        let matching_id = env.register(MatchingContract, ());
+        let matching = MatchingContractClient::new(&env, &matching_id);
+        matching.initialize(&Address::generate(&env), &inventory_id, &requests_id);
+
+        Harness {
+            env,
+            requests,
+            matching,
+            hospital,
+        }
+    }
+
+    fn create(h: &Harness<'_>, required_by: u64) -> u64 {
+        h.requests.create_request(
+            &h.hospital,
+            &BloodType::APositive,
+            &BloodComponent::WholeBlood,
+            &450u32,
+            &Urgency::Urgent,
+            &required_by,
+        )
+    }
+
+    #[test]
+    fn match_request_rejects_request_after_expire_request() {
+        let h = setup();
+        let request_id = create(&h, 11_000);
+
+        // Before the deadline the request matches normally.
+        let result = h.matching.match_request(&request_id);
+        assert_eq!(result.total_matched_ml, 450);
+
+        // expire_request fails while the deadline has not passed.
+        h.env.ledger().set_timestamp(11_000);
+        assert_eq!(
+            h.requests.try_expire_request(&request_id),
+            Err(Ok(request_contract::ContractError::RequestNotExpired))
+        );
+
+        // After the deadline: expire_request succeeds and matching rejects it.
+        h.env.ledger().set_timestamp(11_001);
+        h.requests.expire_request(&request_id);
+        assert_eq!(
+            h.requests.get_request(&request_id).status,
+            RequestStatus::Cancelled
+        );
+        assert!(matches!(
+            h.matching.try_match_request(&request_id),
+            Err(Ok(MatchingError::InvalidRequest))
+        ));
+    }
+
+    #[test]
+    fn match_request_rejects_overdue_request_not_yet_expired() {
+        let h = setup();
+        let request_id = create(&h, 11_000);
+
+        h.env.ledger().set_timestamp(11_001);
+        // Still Pending on-chain, but overdue.
+        assert_eq!(
+            h.requests.get_request(&request_id).status,
+            RequestStatus::Pending
+        );
+        assert!(matches!(
+            h.matching.try_match_request(&request_id),
+            Err(Ok(MatchingError::InvalidRequest))
+        ));
+    }
+
+    #[test]
+    fn match_multiple_requests_skips_overdue_requests() {
+        let h = setup();
+        let overdue = create(&h, 11_000);
+        let current = create(&h, 20_000);
+
+        h.env.ledger().set_timestamp(11_001);
+        let mut ids: Vec<u64> = Vec::new(&h.env);
+        ids.push_back(overdue);
+        ids.push_back(current);
+
+        let results = h.matching.match_multiple_requests(&ids);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results.get(0).unwrap().request_id, current);
     }
 }
