@@ -201,3 +201,12 @@ graph LR
 | `CORS_ORIGIN` | Allowed frontend origins | Required: frontend origin(s) |
 
 See `backend/.env.example` for the full list.
+
+---
+
+## Health Records
+
+Health records keep PHI off-chain and anchor only hashes and access grants on Soroban. See:
+
+- [Health Record Privacy Model](health-records/privacy-model.md) — data classification, on-chain vs off-chain fields, threat model, and erasure semantics.
+- [Health Record Migration Guide](health-records/migration.md) — migrating existing records to versioned `update_record`, with rollback and verification queries.

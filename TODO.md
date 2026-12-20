@@ -31,9 +31,9 @@ not a patient record registry. There is no `patient-registry` contract.
 - [ ] Add `HealthRecordModule` and wire into `AppModule`
 - [ ] Create database entities: `HealthRecordReferenceEntity`, `HealthRecordAclEntity`, `HealthRecordAccessLogEntity`
 - [ ] Write database migration for health record tables
-- [ ] Write property-based and integration tests (see spec tasks 2.2, 3.2, 5.2, 5.3, 6.2, 6.3)
+- [x] Write property-based and integration tests (see spec tasks 2.2, 3.2, 5.2, 5.3, 6.2, 6.3)
 
 ### Documentation
 
 - [ ] OpenAPI/Swagger docs for all health record endpoints
-- [ ] Migration guide for clients once stubbed methods are removed
+- [x] Document the privacy model and migration guide (`docs/health-records/privacy-model.md`, `docs/health-records/migration.md`)
