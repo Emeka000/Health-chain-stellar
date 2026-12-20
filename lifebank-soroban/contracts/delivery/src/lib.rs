@@ -6,18 +6,42 @@ use soroban_sdk::{
 };
 
 mod request_client {
-    use soroban_sdk::{contractclient, Env};
+    use soroban_sdk::{contractclient, contracttype, Address, Env, Vec};
 
-    #[contractclient(name = "RequestContractClient")]
-    #[allow(dead_code)]
-    pub trait RequestContractInterface {
-        fn get_request_counter(env: Env) -> u64;
-        fn get_request(env: Env, request_id: u64) -> RequestStatus;
+    #[contracttype]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum BloodType {
+        APositive,
+        ANegative,
+        BPositive,
+        BNegative,
+        ABPositive,
+        ABNegative,
+        OPositive,
+        ONegative,
     }
 
-    /// Mirror of the request contract's status enum, used to gate attestation.
-    #[soroban_sdk::contracttype]
-    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[contracttype]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum BloodComponent {
+        WholeBlood,
+        RedCells,
+        Plasma,
+        Platelets,
+        Cryoprecipitate,
+    }
+
+    #[contracttype]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Urgency {
+        Critical,
+        Urgent,
+        Routine,
+        Scheduled,
+    }
+
+    #[contracttype]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum RequestStatus {
         Pending,
         Approved,
@@ -25,6 +49,34 @@ mod request_client {
         Fulfilled,
         Cancelled,
         Rejected,
+    }
+
+    /// Mirrors the request contract's return type so cross-contract calls
+    /// decode the entire response before the status is checked.
+    #[contracttype]
+    #[derive(Clone, Debug)]
+    pub struct BloodRequest {
+        pub id: u64,
+        pub hospital_id: Address,
+        pub blood_type: BloodType,
+        pub component: BloodComponent,
+        pub quantity_ml: u32,
+        pub urgency: Urgency,
+        pub created_timestamp: u64,
+        pub required_by_timestamp: u64,
+        pub status: RequestStatus,
+        pub assigned_units: Vec<u64>,
+        pub fulfilled_quantity_ml: u32,
+        pub reservation_id: Option<u64>,
+        pub fulfilled_by: Option<Address>,
+        pub history_len: u32,
+    }
+
+    #[contractclient(name = "RequestContractClient")]
+    #[allow(dead_code)]
+    pub trait RequestContractInterface {
+        fn get_request_counter(env: Env) -> u64;
+        fn get_request(env: Env, request_id: u64) -> BloodRequest;
     }
 }
 
@@ -494,7 +546,8 @@ impl DeliveryContract {
         Ok(())
     }
 
-    /// Record a compliance attestation for a delivery. The request must exist
+    /// Record a compliance attestation for a delivery, identified by its
+    /// request ID in the configured request contract. The request must exist
     /// and be `InProgress` or `Fulfilled`; cancelled, rejected, pending and
     /// approved requests cannot be attested. The hash is capped at
     /// `MAX_COMPLIANCE_HASH_LEN` bytes and the first attestation is permanent
@@ -526,9 +579,8 @@ impl DeliveryContract {
             .instance()
             .set(&DataKey::DeliveryCounter, &counter);
 
-        let status = request_client
-            .get_request(&delivery_id);
-        match status {
+        let request = request_client.get_request(&delivery_id);
+        match request.status {
             RequestStatus::InProgress | RequestStatus::Fulfilled => {}
             _ => return Err(Error::RequestNotDeliverable),
         }
