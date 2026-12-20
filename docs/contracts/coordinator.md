@@ -1,7 +1,9 @@
 # Coordinator Contract
 
 **Location:** `lifebank-soroban/contracts/coordinator/src/lib.rs`  
-**Purpose:** Orchestrates the three-step HealthDonor workflow across the Inventory, Requests, and Payments contracts in a single atomic sequence. Any step that finds a prerequisite state missing returns an error without making state changes.
+**Purpose:** Orchestrates the HealthDonor workflow across the Inventory, Requests, and Payments contracts. The coordinator is a multi-transaction state machine (`Pending → Allocated → Delivered → AwaitingReceipt → Settled`, plus `RolledBack`), not a single atomic sequence: each step is its own transaction and any step that finds a prerequisite state missing returns an error without making state changes.
+
+> **Canonical documentation:** the complete state diagram (Mermaid) and per-transition table — including required signers, cross-contract effects, expiry and temperature-breach paths, and known gaps — lives in [`lifebank-soroban/docs/contracts/coordinator.md`](../../lifebank-soroban/docs/contracts/coordinator.md). The summary below is a quick reference only; refer to the canonical doc for the authoritative workflow.
 
 ---
 
