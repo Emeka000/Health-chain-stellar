@@ -126,3 +126,167 @@ export class CreateRbacTables1708000001000 implements MigrationInterface {
     await queryRunner.query(`DROP TABLE IF EXISTS "roles"`);
   }
 }
+
+const HEALTH_RECORD_PERMISSIONS = [
+  'health-records:create',
+  'health-records:read',
+  'health-records:access:grant',
+  'health-records:access:revoke',
+];
+
+const HEALTH_RECORD_ROLE_MAPPINGS: Record<string, string[]> = {
+  admin: [
+    'health-records:create',
+    'health-records:read',
+    'health-records:access:grant',
+    'health-records:access:revoke',
+  ],
+  hospital: [
+    'health-records:create',
+    'health-records:read',
+    'health-records:access:grant',
+    'health-records:access:revoke',
+  ],
+};
+
+export class CreateHealthRecordTables1708000002000 implements MigrationInterface {
+  name = 'CreateHealthRecordTables1708000002000';
+
+  public async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`
+      CREATE TABLE IF NOT EXISTS "health_record_references" (
+        "id" uuid NOT NULL DEFAULT uuid_generate_v4(),
+        "patient_id" uuid NOT NULL,
+        "record_type" character varying(64) NOT NULL,
+        "external_id" character varying(255) NOT NULL,
+        "provider_id" uuid,
+        "metadata" jsonb,
+        "created_at" TIMESTAMP NOT NULL DEFAULT now(),
+        "updated_at" TIMESTAMP NOT NULL DEFAULT now(),
+        CONSTRAINT "PK_health_record_references_id" PRIMARY KEY ("id"),
+        CONSTRAINT "FK_health_record_references_patient_id" FOREIGN KEY ("patient_id")
+          REFERENCES "users" ("id") ON DELETE CASCADE,
+        CONSTRAINT "FK_health_record_references_provider_id" FOREIGN KEY ("provider_id")
+          REFERENCES "users" ("id") ON DELETE SET NULL
+      )
+    `);
+
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_health_record_references_patient_id"
+        ON "health_record_references" ("patient_id")
+    `);
+
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_health_record_references_provider_id"
+        ON "health_record_references" ("provider_id")
+    `);
+
+    await queryRunner.query(`
+      CREATE TABLE IF NOT EXISTS "health_record_acl" (
+        "id" uuid NOT NULL DEFAULT uuid_generate_v4(),
+        "patient_id" uuid NOT NULL,
+        "provider_id" uuid NOT NULL,
+        "granted_by" uuid,
+        "expires_at" TIMESTAMP,
+        "revoked_at" TIMESTAMP,
+        "created_at" TIMESTAMP NOT NULL DEFAULT now(),
+        "updated_at" TIMESTAMP NOT NULL DEFAULT now(),
+        CONSTRAINT "PK_health_record_acl_id" PRIMARY KEY ("id"),
+        CONSTRAINT "UQ_health_record_acl_patient_provider" UNIQUE ("patient_id", "provider_id"),
+        CONSTRAINT "FK_health_record_acl_patient_id" FOREIGN KEY ("patient_id")
+          REFERENCES "users" ("id") ON DELETE CASCADE,
+        CONSTRAINT "FK_health_record_acl_provider_id" FOREIGN KEY ("provider_id")
+          REFERENCES "users" ("id") ON DELETE CASCADE,
+        CONSTRAINT "FK_health_record_acl_granted_by" FOREIGN KEY ("granted_by")
+          REFERENCES "users" ("id") ON DELETE SET NULL
+      )
+    `);
+
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_health_record_acl_patient_id"
+        ON "health_record_acl" ("patient_id")
+    `);
+
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_health_record_acl_provider_id"
+        ON "health_record_acl" ("provider_id")
+    `);
+
+    await queryRunner.query(`
+      CREATE TABLE IF NOT EXISTS "health_record_access_log" (
+        "id" uuid NOT NULL DEFAULT uuid_generate_v4(),
+        "patient_id" uuid NOT NULL,
+        "actor_id" uuid,
+        "action" character varying(64) NOT NULL,
+        "resource_id" uuid,
+        "ip_address" character varying(64),
+        "user_agent" character varying(255),
+        "created_at" TIMESTAMP NOT NULL DEFAULT now(),
+        CONSTRAINT "PK_health_record_access_log_id" PRIMARY KEY ("id"),
+        CONSTRAINT "FK_health_record_access_log_patient_id" FOREIGN KEY ("patient_id")
+          REFERENCES "users" ("id") ON DELETE CASCADE,
+        CONSTRAINT "FK_health_record_access_log_actor_id" FOREIGN KEY ("actor_id")
+          REFERENCES "users" ("id") ON DELETE SET NULL
+      )
+    `);
+
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_health_record_access_log_patient_id"
+        ON "health_record_access_log" ("patient_id")
+    `);
+
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_health_record_access_log_actor_id"
+        ON "health_record_access_log" ("actor_id")
+    `);
+
+    await queryRunner.query(`
+      INSERT INTO "permissions" ("name", "description") VALUES
+        ('health-records:create', 'Create health record entries'),
+        ('health-records:read', 'Read health records'),
+        ('health-records:access:grant', 'Grant provider access to health records'),
+        ('health-records:access:revoke', 'Revoke provider access to health records')
+      ON CONFLICT ("name") DO NOTHING
+    `);
+
+    await queryRunner.query(`
+      INSERT INTO "roles" ("name", "description") VALUES
+        ('hospital', 'Hospital staff with health record access')
+      ON CONFLICT ("name") DO NOTHING
+    `);
+
+    for (const [roleName, permissions] of Object.entries(HEALTH_RECORD_ROLE_MAPPINGS)) {
+      for (const permission of permissions) {
+        await queryRunner.query(
+          `INSERT INTO "role_permissions" ("role_id", "permission_id")
+           SELECT r."id", p."id" FROM "roles" r CROSS JOIN "permissions" p
+           WHERE r."name" = $1 AND p."name" = $2
+           ON CONFLICT DO NOTHING`,
+          [roleName, permission],
+        );
+      }
+    }
+  }
+
+  public async down(queryRunner: QueryRunner): Promise<void> {
+    for (const [roleName, permissions] of Object.entries(HEALTH_RECORD_ROLE_MAPPINGS)) {
+      for (const permission of permissions) {
+        await queryRunner.query(
+          `DELETE FROM "role_permissions"
+           WHERE "role_id" IN (SELECT "id" FROM "roles" WHERE "name" = $1)
+             AND "permission_id" IN (SELECT "id" FROM "permissions" WHERE "name" = $2)`,
+          [roleName, permission],
+        );
+      }
+    }
+
+    await queryRunner.query(
+      `DELETE FROM "permissions" WHERE "name" = ANY($1)`,
+      [HEALTH_RECORD_PERMISSIONS],
+    );
+
+    await queryRunner.query(`DROP TABLE IF EXISTS "health_record_access_log"`);
+    await queryRunner.query(`DROP TABLE IF EXISTS "health_record_acl"`);
+    await queryRunner.query(`DROP TABLE IF EXISTS "health_record_references"`);
+  }
+}

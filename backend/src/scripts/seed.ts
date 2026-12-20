@@ -12,6 +12,8 @@ import { OrganizationEntity } from '../organizations/entities/organization.entit
 import { OrganizationType } from '../organizations/enums/organization-type.enum';
 import { OrganizationVerificationStatus } from '../organizations/enums/organization-verification-status.enum';
 import { VerificationStatus } from '../organizations/enums/verification-status.enum';
+import { PermissionEntity } from '../auth/entities/permission.entity';
+import { RolePermissionEntity } from '../auth/entities/role-permission.entity';
 
 async function generateBarcode(payload: Record<string, unknown>) {
   return QRCode.toDataURL(JSON.stringify(payload), {
@@ -32,6 +34,8 @@ async function bootstrap() {
     await dataSource.query('TRUNCATE TABLE "users" CASCADE');
     await dataSource.query('TRUNCATE TABLE "organizations" CASCADE');
     await dataSource.query('TRUNCATE TABLE "blood_units" CASCADE');
+    await dataSource.query('TRUNCATE TABLE "role_permissions" CASCADE');
+    await dataSource.query('TRUNCATE TABLE "permissions" CASCADE');
   } catch (error) {
     console.warn('Unable to truncate tables, likely they do not exist yet. Syncing database schema...');
     // If tables don't exist, synchronize will create them (as synchronize: true is set in development)
@@ -184,6 +188,73 @@ async function bootstrap() {
   }
 
   console.log('Blood units seeded.');
+
+  // 5. Seed Health Record Permissions (RBAC)
+  const healthRecordPermissions = [
+    {
+      name: 'health-records:create',
+      description: 'Create health records for a patient',
+      resource: 'health-records',
+      action: 'create',
+    },
+    {
+      name: 'health-records:read',
+      description: 'Read health records',
+      resource: 'health-records',
+      action: 'read',
+    },
+    {
+      name: 'health-records:manage-access',
+      description: 'Grant or revoke provider access to health records',
+      resource: 'health-records',
+      action: 'manage-access',
+    },
+  ];
+
+  const permissionsRepository = dataSource.getRepository(PermissionEntity);
+  const seededPermissions = await permissionsRepository.save(healthRecordPermissions);
+
+  const permissionByName = new Map(
+    seededPermissions.map((permission) => [permission.name, permission]),
+  );
+
+  const rolePermissions = [
+    {
+      role: UserRole.PATIENT,
+      permissions: [
+        permissionByName.get('health-records:create'),
+        permissionByName.get('health-records:read'),
+        permissionByName.get('health-records:manage-access'),
+      ],
+    },
+    {
+      role: UserRole.PROVIDER,
+      permissions: [permissionByName.get('health-records:read')],
+    },
+    {
+      role: UserRole.ADMIN,
+      permissions: [
+        permissionByName.get('health-records:create'),
+        permissionByName.get('health-records:read'),
+        permissionByName.get('health-records:manage-access'),
+      ],
+    },
+  ];
+
+  const rolePermissionsRepository = dataSource.getRepository(RolePermissionEntity);
+  const rolePermissionRows = rolePermissions.flatMap(({ role, permissions }) =>
+    permissions
+      .filter((permission): permission is PermissionEntity => Boolean(permission))
+      .map((permission) => ({
+        role,
+        permissionId: permission.id,
+        permission,
+      })),
+  );
+
+  await rolePermissionsRepository.save(rolePermissionRows);
+
+  console.log('Health record permissions seeded.');
 
   console.log('Seeding completed successfully.');
   await app.close();
