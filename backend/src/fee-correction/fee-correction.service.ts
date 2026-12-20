@@ -406,7 +406,7 @@ export class FeeCorrectionService {
         if (existing) continue;
 
         const originalBreakdown = order.feeBreakdown!;
-        let correctedBreakdown: typeof originalBreakdown;
+        let correctedBreakdown: NonNullable<OrderEntity['feeBreakdown']>;
         let entryStatus = FeeAdjustmentEntryStatus.APPLIED;
 
         try {
@@ -435,11 +435,15 @@ export class FeeCorrectionService {
         const deltaTotalFee =
           (correctedBreakdown.totalFee ?? 0) -
           (originalBreakdown.totalFee ?? 0);
+        const distanceChanged =
+          (correctedBreakdown.distanceKm ?? 0) !==
+          (originalBreakdown.distanceKm ?? 0);
 
         // Skip zero-delta entries (policy change had no effect on this order)
         if (
           entryStatus !== FeeAdjustmentEntryStatus.FAILED &&
-          Math.abs(deltaTotalFee) < 0.0001
+          Math.abs(deltaTotalFee) < 0.0001 &&
+          !distanceChanged
         ) {
           const skippedEntry = manager.create(FeeAdjustmentEntryEntity, {
             correctionRunId: run.id,
@@ -504,23 +508,23 @@ export class FeeCorrectionService {
   private async recomputeFee(
     order: OrderEntity,
     correctedPolicyId: string,
-  ): Promise<OrderEntity['feeBreakdown'] & {}> {
+  ): Promise<NonNullable<OrderEntity['feeBreakdown']>> {
     const policy = await this.feePolicyService.findOne(correctedPolicyId);
 
-    // Use the stored distanceKm from the original fee breakdown.
-    // If not available, refuse to recompute performanceFee to avoid silent corruption.
-    let distanceKm = 0;
-    if (
-      order.feeBreakdown?.distanceKm !== undefined &&
-      order.feeBreakdown.distanceKm !== null
-    ) {
-      distanceKm = order.feeBreakdown.distanceKm;
-    } else {
-      // Distance not persisted; refuse to use a degenerate proxy
+    // Prefer the distance stored on the order itself (authoritative), then the
+    // distance recorded on the original fee breakdown. If neither is available,
+    // refuse to recompute performanceFee to avoid silent corruption.
+    const rawDistance =
+      order.estimatedDistanceKm ?? order.feeBreakdown?.distanceKm ?? null;
+    const distanceKm =
+      rawDistance !== null && rawDistance !== undefined && rawDistance > 0
+        ? rawDistance
+        : 0;
+
+    if (distanceKm === 0) {
       this.logger.warn(
         `Order ${order.id} has no stored distanceKm; performanceFee will not be recomputed`,
       );
-      // distanceKm remains 0 to indicate unknown distance
     }
 
     const breakdown = await this.feePolicyService.previewFees({
@@ -531,7 +535,6 @@ export class FeeCorrectionService {
       quantity: order.quantity,
     });
 
-    const storedDistance = order.feeBreakdown?.distanceKm ?? 0;
     return {
       deliveryFee: breakdown.deliveryFee,
       platformFee: breakdown.platformFee,
@@ -546,7 +549,7 @@ export class FeeCorrectionService {
       baseAmount: breakdown.baseAmount,
       appliedPolicyId: correctedPolicyId,
       auditHash: breakdown.auditHash,
-      distanceKm: storedDistance,
+      distanceKm,
     };
   }
 
@@ -588,7 +591,7 @@ export class FeeCorrectionService {
     orderId: string,
     originalPolicyId: string,
     correctedPolicyId: string,
-    correctedBreakdown: Record<string, unknown>,
+    correctedBreakdown: NonNullable<OrderEntity['feeBreakdown']>,
   ): string {
     const input = `${orderId}|${originalPolicyId}|${correctedPolicyId}|${JSON.stringify(correctedBreakdown)}`;
     // Deterministic djb2-style hash (same algorithm as FeePolicyService for consistency)

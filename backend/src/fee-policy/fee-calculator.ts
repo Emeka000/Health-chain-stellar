@@ -25,6 +25,7 @@ export interface FeeCalculationStep {
 
 export interface FeeCalculationResult {
   baseAmount: number;
+  distanceKm: number;
   deliveryFee: number;
   platformFee: number;
   performanceFee: number;
@@ -133,6 +134,7 @@ export function calculateFee(
 
   return {
     baseAmount,
+    distanceKm,
     deliveryFee,
     platformFee,
     performanceFee,

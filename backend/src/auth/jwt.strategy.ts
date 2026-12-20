@@ -43,8 +43,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         done: (err: Error | null, secret?: string) => void,
       ) => {
         const decoded = decode(rawToken, { complete: true });
+        const headerKid = (decoded?.header as Record<string, unknown> | undefined)
+          ?.kid;
         const kid: string =
-          (decoded?.header as Record<string, string>)?.kid ?? 'key-1';
+          typeof headerKid === 'string' && headerKid.length > 0
+            ? headerKid
+            : 'key-1';
         const secret = jwtKeyService.resolveSecret(kid);
         if (!secret) {
           return done(new UnauthorizedException('Unknown signing key'));

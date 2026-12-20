@@ -100,7 +100,7 @@ export class RoutePlanningService {
     }
 
     // Add API key
-    const apiKey = this.configService.get<string>('GOOGLE_MAPS_API_KEY');
+    const apiKey = this.configService.get<string>('GOOGLE_MAPS_API_KEY') ?? '';
     url.searchParams.set('key', apiKey);
 
     // Make API request
@@ -198,7 +198,7 @@ export class RoutePlanningService {
       url.searchParams.set('departure_time', 'now');
     }
 
-    const apiKey = this.configService.get<string>('GOOGLE_MAPS_API_KEY');
+    const apiKey = this.configService.get<string>('GOOGLE_MAPS_API_KEY') ?? '';
     url.searchParams.set('key', apiKey);
 
     const response = await fetch(url.toString());
@@ -216,7 +216,8 @@ export class RoutePlanningService {
     const leg = route.legs[0];
 
     const durationSeconds = leg.duration.value;
-    const durationInTrafficSeconds = leg.duration_in_traffic?.value;
+    const durationInTrafficSeconds: number =
+      leg.duration_in_traffic?.value ?? durationSeconds;
     const distanceMeters = leg.distance.value;
 
     // Calculate ETA
