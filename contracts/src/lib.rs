@@ -89,6 +89,8 @@ pub enum Error {
     InvalidEvidenceDigest = 39,
     /// A unit ID appears more than once in a caller-supplied batch.
     DuplicateUnitId = 40,
+    /// Invalid input or operation (e.g., self-revocation, record overwrite).
+    InvalidInput = 41,
 }
 
 // Alias for issue/docs terminology.
@@ -4508,12 +4510,24 @@ impl HealthChainContract {
     /// Only a cryptographic hash of the encrypted record reference is stored
     /// on-chain — raw health data never touches the ledger. Emits a
     /// `record_stored` event for audit purposes.
+    ///
+    /// Cannot overwrite an existing record. Use an update mechanism for
+    /// modifications to maintain hash history and detect tampering.
     pub fn store_record(
         env: Env,
         patient: Address,
         record_hash: BytesN<32>,
     ) -> Result<BytesN<32>, Error> {
         patient.require_auth();
+
+        // Prevent overwriting existing records without an update path
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::HealthRecord(patient.clone()))
+        {
+            return Err(Error::InvalidInput);
+        }
 
         let metadata = RecordMetadata {
             record_hash: record_hash.clone(),
@@ -4628,9 +4642,15 @@ impl HealthChainContract {
 
     /// Revoke a previously granted access for `provider` to `patient`'s health
     /// record. Only the patient may revoke access to their own record.
+    /// Cannot revoke the patient's implicit access to their own record.
     /// Emits an `access_revoked` event for audit purposes.
     pub fn revoke_access(env: Env, patient: Address, provider: Address) -> Result<(), Error> {
         patient.require_auth();
+
+        // Prevent self-revocation: patient cannot revoke their own implicit access
+        if patient == provider {
+            return Err(Error::InvalidInput);
+        }
 
         if !env
             .storage()
@@ -10149,5 +10169,94 @@ mod test {
             assert_eq!(unit.allocation_timestamp, None);
         });
         assert_eq!(_client.query_by_hospital(&hospital, &0).len(), 0);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // Health Record Security Tests
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #41)")]
+    fn test_revoke_access_self_revocation_should_fail() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their own health record
+        let patient = Address::generate(&env);
+        let record_hash: BytesN<32> = BytesN::from_array(&env, &[1u8; 32]);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &record_hash);
+
+        // Patient attempts to revoke access from themselves (should fail)
+        env.mock_all_auths();
+        client.revoke_access(&patient, &patient);
+    }
+
+    #[test]
+    fn test_revoke_access_provider_revocation_succeeds() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their own health record
+        let patient = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let record_hash: BytesN<32> = BytesN::from_array(&env, &[2u8; 32]);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &record_hash);
+
+        // Grant access to provider
+        env.mock_all_auths();
+        client.grant_access(&patient, &provider);
+
+        // Patient revokes access from provider (should succeed)
+        env.mock_all_auths();
+        client.revoke_access(&patient, &provider);
+
+        // Verify provider can no longer access the record
+        env.mock_all_auths();
+        let result = client.try_get_record(&patient, &provider);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #41)")]
+    fn test_store_record_overwrite_should_fail() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their initial health record
+        let patient = Address::generate(&env);
+        let initial_hash: BytesN<32> = BytesN::from_array(&env, &[3u8; 32]);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &initial_hash);
+
+        // Patient attempts to overwrite their record (should fail)
+        let new_hash: BytesN<32> = BytesN::from_array(&env, &[4u8; 32]);
+        env.mock_all_auths();
+        client.store_record(&patient, &new_hash);
+    }
+
+    #[test]
+    fn test_store_record_initial_storage_succeeds() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their initial health record (should succeed)
+        let patient = Address::generate(&env);
+        let record_hash: BytesN<32> = BytesN::from_array(&env, &[5u8; 32]);
+
+        env.mock_all_auths();
+        let result = client.store_record(&patient, &record_hash);
+
+        // Verify the record was stored
+        assert_eq!(result, record_hash);
+
+        // Verify patient can retrieve their record
+        env.mock_all_auths();
+        let retrieved_hash = client.get_record(&patient, &patient).unwrap();
+        assert_eq!(retrieved_hash, record_hash);
     }
 }
