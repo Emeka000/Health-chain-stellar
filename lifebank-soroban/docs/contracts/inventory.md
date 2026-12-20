@@ -353,25 +353,11 @@ pub struct StatusChangeHistory {
 
 ## Error codes
 
-| Code | Value | Meaning |
-|---|---|---|
-| `AlreadyInitialized` | 100 | Contract already initialized |
-| `NotInitialized` | 101 | Contract not initialized |
-| `Unauthorized` | 102 | Caller not authorized |
-| `InvalidQuantity` | 116 | quantity_ml outside 100–600 range |
-| `InvalidTimestamp` | 115 | Timestamp validation failed |
-| `NotFound` | 121 | Blood unit not found |
-| `BloodUnitExpired` | 123 | Unit is past shelf life |
-| `DuplicateBloodUnit` | 124 | Serial number already registered |
-| `NotAuthorizedBloodBank` | 132 | Bank not authorized |
-| `NotUnitOwner` | 133 | Requester does not own the unit |
-| `BloodUnitNotAvailable` | 140 | Unit is not in Available status |
-| `InvalidStatusTransition` | 141 | Transition not in allowed matrix |
-| `ReservationNotFound` | 150 | Reservation not found or expired |
-| `ContractPaused` | 160 | Contract is paused |
+The inventory contract reserves error codes **100–199**. The full, authoritative list of every variant with its discriminant and meaning lives in the cross-contract registry: [`../error-codes.md`](../error-codes.md). Codes are never renumbered; new variants take the next unused value in the reserved range.
 
 ## Constants
 
 - Shelf life: **35 days** (`BLOOD_SHELF_LIFE_DAYS`)
 - History page size: **50 entries** per page
 - Valid quantity range: **100–600 ml**
+- Reservation grace window: **518,400 ledgers** (persistent TTL threshold 518,400 / extension 1,036,800)

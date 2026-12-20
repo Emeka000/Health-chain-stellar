@@ -60,3 +60,68 @@ pub enum CoordinatorError {
     PaymentPayerMismatch = 858,
     PaymentUnitMismatch = 859,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, Env};
+
+    const COORDINATOR_RANGE_START: u32 = 800;
+    const COORDINATOR_RANGE_END: u32 = 899;
+
+    #[test]
+    fn error_codes_are_unique_and_in_range() {
+        let variants = [
+            CoordinatorError::AlreadyInitialized,
+            CoordinatorError::NotInitialized,
+            CoordinatorError::Unauthorized,
+            CoordinatorError::WorkflowNotFound,
+            CoordinatorError::WorkflowAlreadyStarted,
+            CoordinatorError::InvalidWorkflowState,
+            CoordinatorError::CannotRollbackSettled,
+            CoordinatorError::RequestNotFound,
+            CoordinatorError::InvalidRequestState,
+            CoordinatorError::UnitNotFound,
+            CoordinatorError::UnitNotAvailable,
+            CoordinatorError::PaymentNotFound,
+            CoordinatorError::InvalidPaymentState,
+            CoordinatorError::DeliveryNotConfirmed,
+            CoordinatorError::IncompatibleBloodType,
+            CoordinatorError::NoUnitsSpecified,
+            CoordinatorError::PaymentRequestMismatch,
+            CoordinatorError::InventoryUpdateFailed,
+            CoordinatorError::PaymentUpdateFailed,
+            CoordinatorError::PaymentFlagFailed,
+            CoordinatorError::RequestUpdateFailed,
+            CoordinatorError::ContractPaused,
+            CoordinatorError::EmergencyHalted,
+            CoordinatorError::WorkflowNotExpired,
+            CoordinatorError::InsufficientQuantity,
+            CoordinatorError::MixedBloodBanks,
+            CoordinatorError::UnitCompromised,
+            CoordinatorError::TemperatureCheckFailed,
+            CoordinatorError::ReceiptNotConfirmed,
+        ];
+
+        let mut seen: Vec<u32> = Vec::new();
+        for variant in variants.iter() {
+            let code = *variant as u32;
+            assert!(
+                (COORDINATOR_RANGE_START..=COORDINATOR_RANGE_END).contains(&code),
+                "error code {code} is outside the coordinator range {COORDINATOR_RANGE_START}-{COORDINATOR_RANGE_END}"
+            );
+            assert!(
+                !seen.contains(&code),
+                "duplicate coordinator error code {code}"
+            );
+            seen.push(code);
+        }
+    }
+
+    #[test]
+    fn request_update_failed_has_single_discriminant() {
+        let _env = Env::default();
+        let _ = soroban_sdk::Address::generate(&_env);
+        assert_eq!(CoordinatorError::RequestUpdateFailed as u32, 833);
+    }
+}

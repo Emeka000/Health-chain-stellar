@@ -1,5 +1,7 @@
 # Analytics Contract
 
+> **Moved:** This document is now maintained at [`lifebank-soroban/docs/contracts/analytics.md`](../../lifebank-soroban/docs/contracts/analytics.md). This file is a pointer only; please update any links to the canonical location.
+
 **Location:** `lifebank-soroban/contracts/analytics/src/lib.rs`  
 **Purpose:** Aggregates protocol-wide metrics into rolling time-window snapshots (daily, weekly, monthly). Domain contracts call `record_*` functions to log donations, requests, deliveries, and payments. External callers query snapshots for dashboards and reporting.
 

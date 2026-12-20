@@ -101,8 +101,12 @@ For contract deployment, full environment variable reference, and contributor gu
 | `backend/` | [Backend README](./backend/README.md) |
 | `contracts/` | [Contracts README](./contracts/README.md) |
 | `lifebank-soroban/` | [Lifebank Soroban README](./lifebank-soroban/README.md) |
-| `lifebank-soroban/docs/contracts/` | [Contract Reference Docs](./lifebank-soroban/docs/contracts/) |
+| `lifebank-soroban/docs/contracts/` | [Contract Reference Docs](./lifebank-soroban/docs/contracts/) — canonical docs for lifebank contracts |
+| `lifebank-soroban/docs/error-codes.md` | [Cross-Contract Error Code Registry](./lifebank-soroban/docs/error-codes.md) |
+| `docs/contracts/` | Pointer stubs to the canonical lifebank docs, plus docs for the root `contracts/` crate |
 | `docs/architecture.md` | [Architecture Diagram](./docs/architecture.md) |
+
+> **Contract docs:** `lifebank-soroban/docs/contracts/` is the single source of truth for lifebank contract documentation. Files under `docs/contracts/` are short pointers to those canonical docs (or, where labelled, documentation for the root `contracts/` crate).
 
 ## Handsoff notes
 

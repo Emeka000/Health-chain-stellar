@@ -83,12 +83,43 @@ async function bootstrap() {
         'HealthDonor Protocol - Transparent health donations on Stellar Soroban',
       )
       .setVersion('1.0.0')
-      .addBearerAuth()
+      .addBearerAuth(
+        {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'JWT',
+          description:
+            'JWT access token issued by the authentication endpoints. ' +
+            'Health-record routes require either the patient who owns the ' +
+            'record or a provider holding an active, unrevoked grant.',
+        },
+        'bearer',
+      )
       .addTag('Authentication', 'User authentication and session management')
+      .addTag(
+        'Health Records',
+        'Store, grant, read, revoke and inspect the history of health records',
+      )
       .build();
 
-    const document = SwaggerModule.createDocument(app, swaggerConfig);
-    SwaggerModule.setup('docs', app, document);
+    const document = SwaggerModule.createDocument(app, swaggerConfig, {
+      // Ensure every health-record route (and its DTO schemas) is emitted in
+      // the generated OpenAPI document, even if a controller is added later.
+      include: undefined,
+      deepScanRoutes: true,
+      operationIdFactory: (_controllerKey, methodKey) => methodKey,
+    });
+
+    // Apply bearer auth globally so health-record operations inherit the
+    // security requirement; individual routes can still opt out with
+    // `@ApiSecurity({})` where appropriate.
+    document.security = [{ bearer: [] }];
+
+    SwaggerModule.setup('docs', app, document, {
+      swaggerOptions: {
+        persistAuthorization: true,
+      },
+    });
   }
 
   const port = configService.get<number>('PORT', 3001);

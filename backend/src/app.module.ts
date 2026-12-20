@@ -44,7 +44,7 @@ import { EventsModule } from './events/events.module';
 import { FeeCorrectionModule } from './fee-correction/fee-correction.module';
 import { FileMetadataModule } from './file-metadata/file-metadata.module';
 import { HealthModule } from './health/health.module';
-import { HealthRecordsModule } from './health-records/health-records.module';
+import { HealthRecordModule } from './health-records/health-record.module';
 import { HospitalsModule } from './hospitals/hospitals.module';
 import { IncidentReviewsModule } from './incident-reviews/incident-reviews.module';
 import { InventoryModule } from './inventory/inventory.module';
@@ -176,7 +176,7 @@ import type Redis from 'ioredis';
     // collide with the fee_policies table under an incompatible schema. See issue #1340.
     FeeCorrectionModule,
     FileMetadataModule,
-    HealthRecordsModule,
+    HealthRecordModule,
     HospitalsModule,
     IncidentReviewsModule,
     InventoryModule,

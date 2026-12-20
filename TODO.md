@@ -35,5 +35,6 @@ not a patient record registry. There is no `patient-registry` contract.
 
 ### Documentation
 
-- [ ] OpenAPI/Swagger docs for all health record endpoints
-- [x] Document the privacy model and migration guide (`docs/health-records/privacy-model.md`, `docs/health-records/migration.md`)
+- [x] OpenAPI/Swagger docs for all health record endpoints — see
+      [docs/health-records/api.md](docs/health-records/api.md) and the generated Swagger UI at `/api/docs`
+- [ ] Migration guide for clients once stubbed methods are removed

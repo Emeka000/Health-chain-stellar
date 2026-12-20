@@ -1,10 +1,12 @@
 # Temperature Contract
 
+> **Canonical document.** This file is the single source of truth for the temperature contract. Any copy under `docs/contracts/` is a pointer only.
+
 Monitors cold-chain integrity for blood units in transit. Accepts IoT sensor readings, detects threshold violations, tracks consecutive violation streaks, and automatically escalates sustained excursions to the coordinator as payment disputes.
 
 ## How it works
 
-1. Admin sets a per-unit temperature threshold (`set_threshold`).
+1. Admin sets a per-unit temperature threshold (`set_threshold`). Threshold changes are time-locked: a new threshold only takes effect after the configured delay, so an admin cannot silently widen a range mid-transit.
 2. IoT oracles or the backend call `log_reading` for each sensor reading.
 3. The contract tracks a consecutive violation streak per unit. Three consecutive violations mark the unit as **compromised**.
 4. When a sustained excursion is confirmed, an authorized oracle calls `report_excursion_to_coordinator`, which calls `coordinator.flag_temperature_breach()` to transition the linked payment to `Disputed`.
@@ -13,7 +15,7 @@ Monitors cold-chain integrity for blood units in transit. Accepts IoT sensor rea
 
 All temperatures are stored as integers scaled ×100 to avoid floating point. For example, 4.5°C is stored as `450`.
 
-## Public functions
+## Public interface
 
 ### initialize
 
@@ -37,7 +39,19 @@ pub fn set_threshold(
 ) -> Result<(), ContractError>
 ```
 
-Admin-only. Sets the acceptable temperature range for a blood unit. `min` must be strictly less than `max`. A threshold must be set before `log_reading` can be called for a unit.
+Admin-only. Sets the acceptable temperature range for a blood unit. `min` must be strictly less than `max` (`InvalidThreshold` otherwise). A threshold must be set before `log_reading` can be called for a unit.
+
+The change is time-locked: the pending threshold is stored with an effective timestamp and only becomes active once the lock period has elapsed. Until then, readings are validated against the previously active threshold.
+
+---
+
+### get_threshold
+
+```rust
+pub fn get_threshold(env: Env, unit_id: u64) -> Result<TemperatureThreshold, ContractError>
+```
+
+Returns the currently active threshold for a unit, or `ThresholdNotFound` if none has been set.
 
 ---
 
@@ -64,7 +78,7 @@ pub fn log_reading(
 
 Records a temperature reading. Requires a threshold to be set for the unit (`ThresholdNotFound` otherwise).
 
-- Determines if the reading is a violation (outside min/max range).
+- Determines if the reading is a violation (outside the active min/max range).
 - Updates the consecutive violation streak: increments on violation, resets to 0 on a clean reading.
 - If the streak reaches 3, marks the unit as compromised (`IsCompromised = true`).
 - Stores readings in pages of 20 entries each.
@@ -163,7 +177,7 @@ pub fn report_excursion_to_coordinator(
 ) -> Result<(), ContractError>
 ```
 
-Calls `coordinator.flag_temperature_breach()` to transition the linked payment to `Disputed`. Only the admin or a whitelisted oracle may call this. Emits `(tmp_excur,)` event with `(unit_id, payment_id, violation_count)`.
+Calls `coordinator.flag_temperature_breach()` to transition the linked payment to `Disputed`. Only the admin or a whitelisted oracle may call this. Emits an excursion event carrying `(unit_id, payment_id, violation_count)`.
 
 ---
 
@@ -229,6 +243,7 @@ pub struct ExcursionSummary {
 | `DataKey::Paused` | Instance | `bool` | Pause flag |
 | `DataKey::CoordinatorContract` | Instance | `Address` | Coordinator contract address |
 | `DataKey::Threshold(unit_id)` | Persistent | `TemperatureThreshold` | Per-unit temperature range |
+| `DataKey::PendingThreshold(unit_id)` | Persistent | `(TemperatureThreshold, u64)` | Time-locked threshold and its effective timestamp |
 | `DataKey::TempPage(unit_id, page)` | Persistent | `Vec<TemperatureReading>` | Reading page (20 entries max) |
 | `DataKey::TempPageLen(unit_id, page)` | Persistent | `u32` | Number of valid entries in a page |
 | `DataKey::ConsecutiveViolationStreak(unit_id)` | Persistent | `u32` | Current consecutive violation count |
@@ -236,6 +251,8 @@ pub struct ExcursionSummary {
 | `DataKey::OracleWhitelist(Address)` | Persistent | `bool` | Whitelisted oracle flag |
 
 ## Error codes
+
+The temperature contract reserves codes **600–699**. The full registry, including the rule that codes are never renumbered, lives in [`../error-codes.md`](../error-codes.md).
 
 | Code | Value | Meaning |
 |---|---|---|

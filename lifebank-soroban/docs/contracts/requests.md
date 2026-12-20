@@ -403,19 +403,10 @@ pub struct RequestHistoryEntry {
 
 ## Error codes
 
-| Code | Meaning |
-|---|---|
-| `AlreadyInitialized` | Contract already initialized |
-| `NotInitialized` | Contract not initialized |
-| `Unauthorized` | Caller is not admin |
-| `NotAuthorizedHospital` | Hospital not authorized |
-| `NotRequestOwner` | Caller is not the hospital or admin |
-| `RequestNotFound` | Request not found |
-| `InvalidRequestStatus` | Transition not allowed from current status |
-| `InvalidQuantity` | quantity_ml is zero or exceeds remaining |
-| `InvalidReason` | Reason string is empty |
-| `InvalidTimestamp` | required_by_timestamp is in the past |
-| `InventoryReleaseFailed` (323) | Inventory refused to release the request's reservation (e.g. inventory paused); the transition was not applied |
-| `RequestNotExpired` (324) | `expire_request` called before `required_by_timestamp` passed |
-| `CoordinatorContractNotSet` (325) | `update_status_by_contract` called before `set_coordinator_contract` |
-| `IdentityCallFailed` (326) | The configured identity contract could not be called to check a permission scope; the transition was not applied |
+The requests contract reserves codes **300–399**. The full, authoritative list of
+every variant with its discriminant and meaning lives in the cross-contract
+registry: [error-codes.md](../error-codes.md#requests-300399).
+
+Codes are never renumbered. The backend maps raw `Error(Contract, #N)` values
+using that registry, so any new variant must be added there in the same change
+that adds it to `error.rs`.

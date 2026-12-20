@@ -1,5 +1,9 @@
 # Payments Contract
 
+> Canonical documentation for the lifebank payments contract
+> (`lifebank-soroban/contracts/payments`). Error codes are registered in the
+> [cross-contract error code registry](../error-codes.md).
+
 Handles escrow-backed payments, donation pledges, vesting schedules, and dispute management. Integrates with the requests contract to validate request state before accepting payments.
 
 ## Payment lifecycle
@@ -327,6 +331,11 @@ pub struct PaymentPage {
 TTL bump: persistent entries are extended to ~60 days whenever remaining TTL falls below ~30 days, both when written and when read.
 
 ## Error codes
+
+The payments contract reserves codes **500–599**. The full, authoritative table
+(including every variant and its meaning) lives in the
+[cross-contract error code registry](../error-codes.md#payments-500599); codes
+are never renumbered, so the backend can map `Error(Contract, #N)` stably.
 
 | Code | Value | Meaning |
 |---|---|---|

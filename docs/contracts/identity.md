@@ -1,7 +1,14 @@
-# Identity Contract
+# Identity Contract (Moved)
 
-**Location:** `lifebank-soroban/contracts/identity/src/lib.rs`  
-**Purpose:** Manages verified organization identities (blood banks and hospitals), role-based access control with optional expiry, fine-grained permission scopes, ratings, performance badges, and delivery proofs. Supports pause/unpause for emergency governance.
+> **This document has moved.** The canonical documentation for the Identity contract now lives at
+> [`lifebank-soroban/docs/contracts/identity.md`](../../lifebank-soroban/docs/contracts/identity.md).
+>
+> This file is kept only as a pointer to avoid breaking existing links. Please update any references
+> to the new location. For root-crate (`contracts/`) documentation, see the docs under
+> [`docs/contracts/`](./) that are explicitly labelled as root-crate docs.
+
+<!-- The content below is retained for historical reference only and may be out of date.
+     See lifebank-soroban/docs/contracts/identity.md for the current version. -->
 
 ---
 

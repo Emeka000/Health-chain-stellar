@@ -1,12 +1,26 @@
 # Event Schema for Off-Chain Indexers
 
-Soroban events are emitted as `(topics, data)` pairs. Topics are used for filtering; data carries the payload. All events below use `symbol_short!` for topic components, which are 1–8 character ASCII strings encoded as `Symbol`.
+Soroban events are emitted as `(topics, data)` pairs. Topics are used for filtering; data carries the payload.
+
+All lifebank contracts publish events using the Soroban `#[contractevent]` attribute macro. Each
+event is a Rust struct whose name is the event name. The macro derives the topic layout from the
+struct: by default the event name is the first topic, and any field annotated with `#[topic]` is
+appended as an additional topic. All remaining fields are serialised into the event data map.
+
+> **Note:** Earlier versions of this document described `symbol_short!` topic tuples such as
+> `(coord, init, v1)`. Those topics are **not** emitted by any lifebank contract and must not be
+> used for filtering. Use the struct names and `#[topic]` fields documented below.
 
 To subscribe to events, use the Stellar Horizon API or a Soroban RPC node:
 
 ```
-GET /v1/events?contract_id=<CONTRACT_ID>&topic[0]=<TOPIC>
+GET /v1/events?contract_id=<CONTRACT_ID>&topic[0]=<EVENT_NAME>
 ```
+
+The event catalogue below is generated from the `#[contractevent]` definitions in
+`lifebank-soroban/contracts`. Run `lifebank-soroban/scripts/check-event-docs.sh` to verify that
+this document is in sync with the contracts; CI fails if an event is added, removed or renamed
+without updating this file.
 
 ---
 
@@ -14,68 +28,85 @@ GET /v1/events?contract_id=<CONTRACT_ID>&topic[0]=<TOPIC>
 
 Contract: `coordinator_contract`
 
-### coord:init:v1
+### CoordInitialized
 
 Emitted when the coordinator is initialized.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("coord"), Symbol("init"), Symbol("v1"))` | |
-| data | `Address` | Admin address |
+| topics | `(Symbol("CoordInitialized"),)` | |
+| data | `admin: Address` | Admin address |
+| entrypoint | `initialize` | |
 
-### coord:alloc:v1
+### UnitsAllocated
 
 Emitted when `allocate_units` succeeds.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("coord"), Symbol("alloc"), Symbol("v1"))` | |
-| data | `(u64, u32)` | `(request_id, unit_count)` |
+| topics | `(Symbol("UnitsAllocated"),)` | |
+| data | `request_id: u64`, `unit_count: u32` | Allocated units |
+| entrypoint | `allocate_units` | |
 
-### coord:dlvrd:v1
+### DeliveryConfirmed
 
 Emitted when `confirm_delivery` succeeds.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("coord"), Symbol("dlvrd"), Symbol("v1"))` | |
-| data | `(u64, String)` | `(request_id, delivery_location)` |
+| topics | `(Symbol("DeliveryConfirmed"),)` | |
+| data | `request_id: u64`, `delivery_location: String` | Delivery confirmation |
+| entrypoint | `confirm_delivery` | |
 
-### coord:settld:v1
+### PaymentSettled
 
 Emitted when `settle_payment` succeeds.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("coord"), Symbol("settld"), Symbol("v1"))` | |
-| data | `(u64, u64)` | `(request_id, payment_id)` |
+| topics | `(Symbol("PaymentSettled"),)` | |
+| data | `request_id: u64`, `payment_id: u64` | Settlement reference |
+| entrypoint | `settle_payment` | |
 
-### coord:rollbk:v1
+### RollbackExecuted
 
 Emitted when `rollback` succeeds.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("coord"), Symbol("rollbk"), Symbol("v1"))` | |
-| data | `u64` | `request_id` |
+| topics | `(Symbol("RollbackExecuted"),)` | |
+| data | `request_id: u64` | Rolled-back request |
+| entrypoint | `rollback` | |
 
-### coord:emrghlt:v1
+### EmergencyHaltActivated
 
 Emitted when `emergency_halt` is activated.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("coord"), Symbol("emrghlt"), Symbol("v1"))` | |
-| data | `Address` | Admin address |
+| topics | `(Symbol("EmergencyHaltActivated"),)` | |
+| data | `admin: Address` | Admin address |
+| entrypoint | `emergency_halt` | |
 
-### coord:tmp_brch
+### TemperatureBreachFlagged
 
 Emitted when a temperature breach is flagged.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("coord"), Symbol("tmp_brch"))` | |
-| data | `(u64, u64, u64)` | `(payment_id, unit_id, ledger_timestamp)` |
+| topics | `(Symbol("TemperatureBreachFlagged"),)` | |
+| data | `payment_id: u64`, `unit_id: u64`, `ledger_timestamp: u64` | Breach details |
+| entrypoint | `flag_temperature_breach` | |
+
+### CoordExpired
+
+Emitted when a coordinator request expires.
+
+| Field | Type | Description |
+|---|---|---|
+| topics | `(Symbol("CoordExpired"),)` | |
+| data | `request_id: u64` | Expired request |
+| entrypoint | `expire_request` | |
 
 ---
 
@@ -83,91 +114,65 @@ Emitted when a temperature breach is flagged.
 
 Contract: `inventory_contract`
 
-### blood_registered:v1
+### BloodRegistered
 
 Emitted when a blood unit is registered.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("blood_registered"), Symbol("v1"))` | |
-| data | `BloodRegisteredEvent` | See struct below |
+| topics | `(Symbol("BloodRegistered"),)` | |
+| data | `blood_unit_id: u64`, `bank_id: Address`, `blood_type: BloodType`, `quantity_ml: u32`, `expiration_timestamp: u64`, `registered_at: u64` | Registered unit |
+| entrypoint | `register_blood` | |
 
-```
-BloodRegisteredEvent {
-    blood_unit_id: u64,
-    bank_id: Address,
-    blood_type: BloodType,
-    quantity_ml: u32,
-    expiration_timestamp: u64,
-    registered_at: u64,
-}
-```
-
-### status_changed:v1
+### StatusChanged
 
 Legacy status change event (kept for backwards compatibility).
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("status_changed"), Symbol("v1"))` | |
-| data | `StatusChangeEvent` | See struct below |
+| topics | `(Symbol("StatusChanged"),)` | |
+| data | `blood_unit_id: u64`, `from_status: BloodStatus`, `to_status: BloodStatus`, `authorized_by: Address`, `changed_at: u64`, `reason: Option<String>` | Status transition |
+| entrypoint | `update_status` | |
 
-```
-StatusChangeEvent {
-    blood_unit_id: u64,
-    from_status: BloodStatus,
-    to_status: BloodStatus,
-    authorized_by: Address,
-    changed_at: u64,
-    reason: Option<String>,
-}
-```
+### BloodUnitChanged
 
-### bld_unit_chg:v1
-
-Canonical audit event for every status transition. Prefer this over `status_changed` for new indexers.
+Canonical audit event for every status transition. Prefer this over `StatusChanged` for new indexers.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("bld_unit_chg"), Symbol("v1"))` | |
-| data | `AuditEvent` | See struct below |
+| topics | `(Symbol("BloodUnitChanged"),)` | |
+| data | `unit_id: u64`, `previous_status: BloodStatus`, `new_status: BloodStatus`, `actor: Address`, `timestamp: u64` | Audit record |
+| entrypoint | `update_status` | |
 
-```
-AuditEvent {
-    unit_id: u64,
-    previous_status: BloodStatus,
-    new_status: BloodStatus,
-    actor: Address,
-    timestamp: u64,
-}
-```
-
-### blood_reserved:v1
+### BloodReserved
 
 Emitted when a reservation is created.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("blood_reserved"), Symbol("v1"))` | |
-| data | `(u64, Address, u32)` | `(reservation_id, requester, unit_count)` |
+| topics | `(Symbol("BloodReserved"),)` | |
+| data | `reservation_id: u64`, `requester: Address`, `unit_count: u32` | Reservation details |
+| entrypoint | `reserve_blood` | |
 
-### reservation_released:v1
+### ReservationReleased
 
 Emitted when a reservation is released.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("reservation_released"), Symbol("v1"))` | |
-| data | `u64` | `reservation_id` |
+| topics | `(Symbol("ReservationReleased"),)` | |
+| data | `reservation_id: u64` | Released reservation |
+| entrypoint | `release_reservation` | |
 
-### invalid_transition:v1
+### InvalidTransition
 
 Emitted when an invalid status transition is attempted (for debugging).
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("invalid_transition"), Symbol("v1"))` | |
-| data | `(u64, u32, u32)` | `(blood_unit_id, from_status as u32, to_status as u32)` |
+| topics | `(Symbol("InvalidTransition"),)` | |
+| data | `blood_unit_id: u64`, `from_status: u32`, `to_status: u32` | Attempted transition |
+| entrypoint | `update_status` | |
 
 ---
 
@@ -175,70 +180,77 @@ Emitted when an invalid status transition is attempted (for debugging).
 
 Contract: `payments_contract`
 
-### payment:created:v1
+### PaymentCreated
 
 Emitted when a non-escrow payment is created.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("payment"), Symbol("created"), Symbol("v1"))` | |
-| data | `u64` | `payment_id` |
+| topics | `(Symbol("PaymentCreated"),)` | |
+| data | `payment_id: u64` | Created payment |
+| entrypoint | `create_payment` | |
 
-### payment:escrowed:v1
+### PaymentEscrowed
 
 Emitted when an escrow payment is created and funds are locked.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("payment"), Symbol("escrowed"), Symbol("v1"))` | |
-| data | `u64` | `payment_id` |
+| topics | `(Symbol("PaymentEscrowed"),)` | |
+| data | `payment_id: u64` | Escrowed payment |
+| entrypoint | `create_escrow_payment` | |
 
-### payment:status
+### PaymentStatusChanged
 
 Emitted on every status transition via `update_status`.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("payment"), Symbol("status"))` | |
-| data | `(u64, PaymentStatus, PaymentStatus)` | `(payment_id, old_status, new_status)` |
+| topics | `(Symbol("PaymentStatusChanged"),)` | |
+| data | `payment_id: u64`, `old_status: PaymentStatus`, `new_status: PaymentStatus` | Status transition |
+| entrypoint | `update_status` | |
 
-### payment:released
+### PaymentReleased
 
 Emitted when escrow funds are released to the payee.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("payment"), Symbol("released"))` | |
-| data | `(u64, Address, i128)` | `(payment_id, payee, amount)` |
+| topics | `(Symbol("PaymentReleased"),)` | |
+| data | `payment_id: u64`, `payee: Address`, `amount: i128` | Released funds |
+| entrypoint | `release_escrow` | |
 
-### payment:refunded
+### PaymentRefunded
 
 Emitted when escrow funds are refunded to the payer.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("payment"), Symbol("refunded"))` | |
-| data | `(u64, Address, i128)` | `(payment_id, payer, amount)` |
+| topics | `(Symbol("PaymentRefunded"),)` | |
+| data | `payment_id: u64`, `payer: Address`, `amount: i128` | Refunded funds |
+| entrypoint | `refund_escrow` | |
 
-### payment:disputed:v1
+### PaymentDisputed
 
 Emitted when a dispute is recorded.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("payment"), Symbol("disputed"), Symbol("v1"))` | |
-| data | `(u64, u32, String)` | `(payment_id, reason_code, case_id)` |
+| topics | `(Symbol("PaymentDisputed"),)` | |
+| data | `payment_id: u64`, `reason_code: u32`, `case_id: String` | Dispute details |
+| entrypoint | `record_dispute` | |
 
 Reason codes: 1=FailedDelivery, 2=TemperatureExcursion, 3=PaymentContested, 4=WrongItem, 5=DamagedGoods, 6=LateDelivery, 7=Other
 
-### payment:resolved:v1
+### PaymentDisputeResolved
 
 Emitted when a dispute is resolved.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("payment"), Symbol("resolved"), Symbol("v1"))` | |
-| data | `u64` | `payment_id` |
+| topics | `(Symbol("PaymentDisputeResolved"),)` | |
+| data | `payment_id: u64` | Resolved payment |
+| entrypoint | `resolve_dispute` | |
 
 ---
 
@@ -246,43 +258,37 @@ Emitted when a dispute is resolved.
 
 Contract: `requests_contract`
 
-### request_created
+### RequestCreated
 
 Emitted when a blood request is created.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("req_created"), Symbol("v1"))` | |
-| data | `RequestCreatedEvent` | See struct below |
+| topics | `(Symbol("RequestCreated"),)` | |
+| data | `request_id: u64`, `hospital: Address`, `blood_type: BloodType`, `quantity_ml: u32`, `urgency: u32`, `timestamp: u64` | Created request |
+| entrypoint | `create_request` | |
 
-```
-RequestCreatedEvent {
-    request_id: u64,
-    hospital: Address,
-    blood_type: BloodType,
-    quantity_ml: u32,
-    urgency: u32,   // 1=Scheduled, 2=Routine, 3=Urgent, 4=Critical
-    timestamp: u64,
-}
-```
+Urgency values: 1=Scheduled, 2=Routine, 3=Urgent, 4=Critical
 
-### request_status_updated
+### RequestStatusUpdated
 
 Emitted on every status transition.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("req_updated"), Symbol("v1"))` | |
-| data | `(u64, Address, RequestStatus, RequestStatus, u64)` | `(request_id, actor, old_status, new_status, timestamp)` |
+| topics | `(Symbol("RequestStatusUpdated"),)` | |
+| data | `request_id: u64`, `actor: Address`, `old_status: RequestStatus`, `new_status: RequestStatus`, `timestamp: u64` | Status transition |
+| entrypoint | `update_request_status` | |
 
-### request_cancelled
+### RequestCancelled
 
 Emitted when a request is cancelled.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("req_cancel"), Symbol("v1"))` | |
-| data | `(u64, Address, u64)` | `(request_id, actor, timestamp)` |
+| topics | `(Symbol("RequestCancelled"),)` | |
+| data | `request_id: u64`, `actor: Address`, `timestamp: u64` | Cancellation details |
+| entrypoint | `cancel_request` | |
 
 ---
 
@@ -290,14 +296,41 @@ Emitted when a request is cancelled.
 
 Contract: `temperature_contract`
 
-### tmp_excur
+### TemperatureExcursion
 
 Emitted when an excursion is reported to the coordinator.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("tmp_excur"),)` | |
-| data | `(u64, u64, u32)` | `(unit_id, payment_id, violation_count)` |
+| topics | `(Symbol("TemperatureExcursion"),)` | |
+| data | `unit_id: u64`, `payment_id: u64`, `violation_count: u32` | Excursion details |
+| entrypoint | `report_excursion` | |
+
+---
+
+## Identity events
+
+Contract: `identity_contract`
+
+### IdentityRegistered
+
+Emitted when an identity is registered.
+
+| Field | Type | Description |
+|---|---|---|
+| topics | `(Symbol("IdentityRegistered"),)` | |
+| data | `address: Address`, `role: u32` | Registered identity |
+| entrypoint | `register_identity` | |
+
+### IdentityVerified
+
+Emitted when an identity is verified.
+
+| Field | Type | Description |
+|---|---|---|
+| topics | `(Symbol("IdentityVerified"),)` | |
+| data | `address: Address` | Verified identity |
+| entrypoint | `verify_identity` | |
 
 ---
 
@@ -305,16 +338,18 @@ Emitted when an excursion is reported to the coordinator.
 
 Contract: `reputation_contract`
 
-### rep:updated:v1
+### ReputationUpdated
 
 Emitted when a reputation score is recalculated.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("rep"), Symbol("updated"), Symbol("v1"))` | |
-| data | `(u64, i64)` | `(entity_id, final_score_x100)` |
+| topics | `(Symbol("ReputationUpdated"),)` | |
+| data | `entity_id: u64`, `final_score_x100: i64` | Updated score |
 
 Score is ×100 (e.g. `7823` = 78.23 / 100).
+
+| entrypoint | `update_reputation` | |
 
 ### Reputation: update_from_event
 
@@ -330,10 +365,9 @@ Call signature (indexer -> contract): `(event_kind: u32, entity_id: u64, complet
 - `2` = `dispute_resolved_against` — treat as a negative outcome; increments fraud flags.
 
 Suggested indexer behavior:
-- Subscribe to `payment:released` / `payment:refunded` / `payment:resolved` events.
+- Subscribe to `PaymentReleased` / `PaymentRefunded` / `PaymentDisputeResolved` events.
 - Map the on-chain addresses/payment IDs to the internal `entity_id` (u64) used by the reputation contract.
 - Call `update_from_event` with the appropriate `event_kind` and `timestamp` derived from the event payload.
-
 
 ---
 
@@ -341,27 +375,93 @@ Suggested indexer behavior:
 
 Contract: `analytics_contract`
 
-### anlytcs:init:v1
+### AnalyticsInitialized
 
 Emitted when the analytics contract is initialized.
 
 | Field | Type | Description |
 |---|---|---|
-| topics | `(Symbol("anlytcs"), Symbol("init"), Symbol("v1"))` | |
-| data | `Address` | Admin address |
+| topics | `(Symbol("AnalyticsInitialized"),)` | |
+| data | `admin: Address` | Admin address |
+| entrypoint | `initialize` | |
+
+---
+
+## Matching events
+
+Contract: `matching_contract`
+
+### MatchProposed
+
+Emitted when a match is proposed between a request and available units.
+
+| Field | Type | Description |
+|---|---|---|
+| topics | `(Symbol("MatchProposed"),)` | |
+| data | `request_id: u64`, `unit_ids: Vec<u64>` | Proposed match |
+| entrypoint | `propose_match` | |
+
+### MatchAccepted
+
+Emitted when a proposed match is accepted.
+
+| Field | Type | Description |
+|---|---|---|
+| topics | `(Symbol("MatchAccepted"),)` | |
+| data | `request_id: u64`, `unit_ids: Vec<u64>` | Accepted match |
+| entrypoint | `accept_match` | |
+
+---
+
+## Delivery events
+
+Contract: `delivery_contract`
+
+### DeliveryAssigned
+
+Emitted when a delivery is assigned to a courier.
+
+| Field | Type | Description |
+|---|---|---|
+| topics | `(Symbol("DeliveryAssigned"),)` | |
+| data | `delivery_id: u64`, `courier: Address` | Assigned delivery |
+| entrypoint | `assign_delivery` | |
+
+### DeliveryCompleted
+
+Emitted when a delivery is completed.
+
+| Field | Type | Description |
+|---|---|---|
+| topics | `(Symbol("DeliveryCompleted"),)` | |
+| data | `delivery_id: u64`, `timestamp: u64` | Completed delivery |
+| entrypoint | `complete_delivery` | |
 
 ---
 
 ## Indexer recommendations
 
-- Subscribe to `bld_unit_chg:v1` (not `status_changed:v1`) for blood unit state — it is the canonical audit event.
-- Subscribe to `payment:status` for all payment transitions; it fires on every `update_status` call including coordinator-driven ones.
-- Subscribe to `coord:settld:v1` to trigger downstream settlement logic (e.g. updating the backend database).
-- Subscribe to `coord:tmp_brch` to alert operations teams of cold-chain incidents.
+- Subscribe to `BloodUnitChanged` (not `StatusChanged`) for blood unit state — it is the canonical audit event.
+- Subscribe to `PaymentStatusChanged` for all payment transitions; it fires on every `update_status` call including coordinator-driven ones.
+- Subscribe to `PaymentSettled` to trigger downstream settlement logic (e.g. updating the backend database).
+- Subscribe to `TemperatureBreachFlagged` to alert operations teams of cold-chain incidents.
 - The `BloodStatus` and `PaymentStatus` enums are encoded as their XDR discriminant integers in events. Map them as follows:
 
-**BloodStatus integers** (from `BloodStatus as u32` in `invalid_transition` events):
+**BloodStatus integers** (from `BloodStatus as u32` in `InvalidTransition` events):
 `0=Available, 1=Reserved, 2=InTransit, 3=Delivered, 4=Expired, 5=Compromised, 6=Disposed`
 
 **PaymentStatus integers** (from `status_index_key` in payments):
 `0=Pending, 1=Locked, 2=Released, 3=Refunded, 4=Disputed, 5=Cancelled`
+
+---
+
+## Keeping this document in sync
+
+The event catalogue is checked by `lifebank-soroban/scripts/check-event-docs.sh`. The script scans
+`lifebank-soroban/contracts` for `#[contractevent]` struct definitions and verifies that every
+event name appears as a `### <EventName>` heading in this file, and that no stale `symbol_short!`
+topic examples remain. Run it locally before opening a PR:
+
+```bash
+./scripts/check-event-docs.sh
+```

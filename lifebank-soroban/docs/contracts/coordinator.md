@@ -2,6 +2,9 @@
 
 The coordinator is the integration hub. It holds references to the requests, inventory, and payments contracts and enforces the canonical three-step delivery workflow. No blood unit can be delivered and no payment can be released without passing through this contract.
 
+> This is the canonical coordinator contract documentation. Error codes are
+> registered in the cross-contract [error code registry](../error-codes.md).
+
 ## Deployment wiring
 
 The coordinator authorizes every cross-contract call as itself (a direct
@@ -23,6 +26,21 @@ The coordinator drives the request lifecycle through
 | `settle_payment` | `→ Fulfilled` |
 | `rollback` / `expire_workflow` | `→ Cancelled` (skipped if already closed) |
 | `finalize_settlement` | none (payment state only) |
+
+## Workflow sequence
+
+1. `allocate_units` — the admin reserves units through inventory, approves the
+   request, records the reservation on it, and creates a `WorkflowRecord` in
+   `Allocated`.
+2. `confirm_delivery` — the admin moves the reserved units to `InTransit` and
+   then `Delivered`, records the delivery location, and marks the workflow
+   `Delivered`.
+3. `settle_payment` — the admin releases the escrow. If the payment is
+   immediately `Released` the workflow becomes `Settled`; otherwise it becomes
+   `AwaitingReceipt` and is completed later by `finalize_settlement`.
+4. `rollback` / `expire_workflow` — unwind an `Allocated` or
+   `AwaitingReceipt` workflow, refunding a `Locked` payment and releasing the
+   inventory reservation where applicable.
 
 ## State machine
 
@@ -124,7 +142,7 @@ pub fn initialize(
 ) -> Result<(), CoordinatorError>
 ```
 
-One-time setup. Stores the admin address and the three domain contract addresses. Emits `(coord, init, v1)` event. Returns `AlreadyInitialized` if called again.
+One-time setup. Stores the admin address and the three domain contract addresses. Emits an initialization event. Returns `AlreadyInitialized` if called again.
 
 ---
 
@@ -158,7 +176,7 @@ Step 1 of the workflow.
   `requests.set_reservation_id`, so cancelling the request returns the units to
   `Available`.
 - Creates a `WorkflowRecord` with status `Allocated`.
-- Emits `(coord, alloc, v1)` with `(request_id, unit_ids, unit_count)`.
+- Emits an allocation event carrying `(request_id, unit_ids, unit_count)`.
 
 Fails if the contract is paused.
 
@@ -184,7 +202,7 @@ Step 2 of the workflow.
   be rolled back, refunding the payment).
 - Transitions each unit: `Reserved → InTransit`, then `InTransit → Delivered` (via `mark_delivered`).
 - Sets `delivery_confirmed = true` and stores `delivery_location`.
-- Emits `(coord, dlvrd, v1)` with `(request_id, location)`.
+- Emits a delivery event carrying `(request_id, location)`.
 
 Blocked by both `pause()` and `emergency_halt()`.
 
@@ -207,9 +225,9 @@ Step 3 of the workflow.
 - Payment must be `Locked`, and no unit may be reported compromised.
 - Releases the payment (`release_escrow` for escrows, which only records the
   coordinator's half until the hospital calls `confirm_receipt`), then re-reads it:
-  - `Released` → workflow `Settled`, emits `(coord, settld)` with `(request_id, payment_id)`;
+  - `Released` → workflow `Settled`, emits a settlement event with `(request_id, payment_id)`;
   - otherwise → workflow `AwaitingReceipt` with a fresh 48 h `expires_at`, emits
-    `(coord, awt_rcpt)` with `(request_id, payment_id)`.
+    an awaiting-receipt event with `(request_id, payment_id)`.
 
 Blocked by both `pause()` and `emergency_halt()`.
 
@@ -222,8 +240,8 @@ pub fn finalize_settlement(env: Env, request_id: u64) -> Result<(), CoordinatorE
 ```
 
 Permissionless. Completes an `AwaitingReceipt` workflow from the payment's state:
-`Released` → `Settled` (emits `coord/settld`), `Refunded`/`Cancelled` →
-`RolledBack` (emits `coord/rollbk`). Returns `ReceiptNotConfirmed` while the
+`Released` → `Settled` (emits a settlement event), `Refunded`/`Cancelled` →
+`RolledBack` (emits a rollback event). Returns `ReceiptNotConfirmed` while the
 payment is still `Locked`.
 
 ---
@@ -254,7 +272,7 @@ both `pause()` and `emergency_halt()`.
   `CannotRollbackSettled` if the escrow has already been Released.
 - If the payment is `Locked`, transitions it to `Refunded`. Other payment states are left unchanged.
 - Sets workflow status to `RolledBack`.
-- Emits `(coord, rollbk, v1)` with `request_id`.
+- Emits a rollback event carrying `request_id`.
 
 Returns `CannotRollbackSettled` if the workflow has already settled.
 
@@ -267,11 +285,8 @@ pub fn expire_workflow(env: Env, request_id: u64) -> Result<(), CoordinatorError
 ```
 
 Permissionless: anyone may call it once `ledger.timestamp() >= expires_at` on
-an `Allocated` or `AwaitingReceipt` workflow. Performs the same unwinding as
-`rollback` without any signature. Emits `(coord, expired, v1)` with
-`request_id`. Returns `WorkflowNotExpired` before the deadline and
-`InvalidWorkflowState` from any other state (including `Delivered`, which has
-no expiry path).
+an `Allocated` workflow. Performs the same unwinding as `rollback` without any
+signature. Emits an expiry event carrying `request_id`.
 
 ---
 
@@ -290,7 +305,7 @@ Called by the temperature contract when a sustained excursion is detected.
 
 - Requires `caller` auth (must be a whitelisted oracle or admin on the temperature contract side).
 - Payment must be `Locked`; calls `payments.record_dispute(TemperatureExcursion)`.
-- Emits `(coord, tmp_brch)` with `(payment_id, unit_id, timestamp)`.
+- Emits a temperature-breach event carrying `(payment_id, unit_id, timestamp)`.
 
 ---
 
@@ -320,8 +335,8 @@ Admin-only. Unlike `pause()`, the emergency halt is stored in its own
 `expire_workflow` and the temperature-breach paths) with
 `CoordinatorError::EmergencyHalted`. The two flags are cleared separately:
 `unpause()` never clears the halt, and `clear_emergency_halt()` never clears the
-pause — an incident therefore has to be acknowledged explicitly. Emits
-`(coord, emrghlt, v1)` on activation.
+pause — an incident therefore has to be acknowledged explicitly. Emits an
+emergency-halt event on activation.
 
 ---
 
@@ -401,6 +416,11 @@ pub struct ExcursionSummary {
 
 ## Error codes
 
+The coordinator reserves the **800–899** range. The authoritative list of every
+variant, its discriminant and its meaning lives in the cross-contract
+[error code registry](../error-codes.md); the table below is a summary and must
+not be edited independently.
+
 | Code | Value | Meaning |
 |---|---|---|
 | `AlreadyInitialized` | 800 | `initialize()` called twice |
@@ -431,7 +451,6 @@ pub struct ExcursionSummary {
 | `MixedBloodBanks` | 851 | Allocated units belong to more than one blood bank |
 | `UnitCompromised` | 852 | Temperature contract reports a unit as compromised |
 | `TemperatureCheckFailed` | 853 | Cross-contract `is_compromised` call failed |
-| `RequestUpdateFailed` | 854 | Cross-contract call to requests failed |
 | `ReceiptNotConfirmed` | 855 | `finalize_settlement` called before the escrow was released |
 
 ## Payments authority
