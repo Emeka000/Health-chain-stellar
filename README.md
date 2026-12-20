@@ -112,11 +112,5 @@ For contract deployment, full environment variable reference, and contributor gu
 <!-- handsoff-issue-1842 -->
 - #1842: [lifebank/coordinator] Workflow expiry is a fixed 6 hours for every request, and isn't configurable
 
-<!-- handsoff-issue-1955 -->
-- #1955: [lifebank/coordinator] Coordinator calls admin-signed requests/inventory entrypoints and never drives the request lifecycle
-
-<!-- handsoff-issue-1956 -->
-- #1956: [lifebank/coordinator] allocate_units reserves before approving, which deadlocks with inventory's is_request_approved check
-
-<!-- handsoff-issue-1957 -->
-- #1957: [lifebank/coordinator] Delivered workflows never expire, and confirm_delivery is accepted after expires_at
+<!-- handsoff-issue-1951 -->
+- #1951: [contracts] Root crate test fails: test_dispute_resolution_in_favor_of_payee_allows_completion expects Resolved but resolve_dispute sets Completed
