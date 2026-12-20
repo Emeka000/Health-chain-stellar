@@ -1,4 +1,10 @@
-# HealthChain Registry Contract
+# HealthChain Registry Contract (Root Crate)
+
+> **Scope:** This document describes the **root-crate** contract at `contracts/src/lib.rs`
+> (the `contracts/` crate), not a `lifebank-soroban` contract.
+> For the domain-sliced Lifebank contracts (`coordinator`, `inventory`, `matching`,
+> `payments`, `temperature`, `analytics`, `delivery`, `identity`), see the canonical
+> docs under [`lifebank-soroban/docs/contracts/`](../../lifebank-soroban/docs/contracts/).
 
 **Location:** `contracts/src/lib.rs`  
 **Purpose:** The root Soroban contract for the HealthDonor Protocol. It maintains a verified registry of blood banks and hospitals, tracks individual blood unit lifecycles, and records payment and dispute state on-chain.

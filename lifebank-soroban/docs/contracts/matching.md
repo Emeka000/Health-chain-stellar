@@ -2,6 +2,40 @@
 
 The matching contract allocates available blood units to requests. It exposes two entrypoints: `match_request` for a single request and `match_multiple_requests` for batch matching.
 
+> Canonical doc. Error codes are listed in the [error code registry](../error-codes.md); the ranges below are reserved for this contract.
+
+## Public interface
+
+```rust
+pub fn match_request(env: Env, request_id: u64) -> Result<MatchResult, MatchingError>;
+pub fn match_multiple_requests(
+    env: Env,
+    request_ids: Vec<u64>,
+) -> Result<Vec<MatchResult>, MatchingError>;
+```
+
+## Storage layout
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `DataKey::InventoryContract` | `Address` | Address of the inventory contract used to read and reserve units. |
+| `DataKey::CoordinatorContract` | `Address` | Address of the coordinator contract used to load request details. |
+| `DataKey::MaxBatchSize` | `u32` | Optional override for `MAX_BATCH_SIZE`. |
+
+## `MatchResult`
+
+```rust
+pub struct MatchResult {
+    pub request_id: u64,
+    pub blood_bank_id: u64,
+    pub unit_ids: Vec<u64>,
+    pub total_units: u32,
+    pub partial_fulfillment: bool,
+}
+```
+
+`unit_ids` always belongs to a single `blood_bank_id` (see *Single blood bank per result* below), and `total_units` equals `unit_ids.len()`.
+
 ## Entrypoints
 
 ### `match_request`
@@ -67,6 +101,8 @@ Invalid or non-`Pending` requests are skipped rather than aborting the whole bat
 `InventoryUnavailable` is not skipped: it aborts the whole batch, since it affects every request and skipping would hide the outage.
 
 ## Errors
+
+The full list of variants, their discriminants and reserved range lives in the [error code registry](../error-codes.md). The most relevant ones:
 
 | Error | Condition |
 | --- | --- |

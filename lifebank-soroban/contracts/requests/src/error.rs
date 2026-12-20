@@ -100,4 +100,56 @@ mod tests {
             }
         }
     }
+
+    /// Reserved range for the requests contract, as documented in
+    /// `lifebank-soroban/docs/error-codes.md`. Codes are never renumbered.
+    const REQUESTS_RANGE_START: u32 = 300;
+    const REQUESTS_RANGE_END: u32 = 399;
+
+    /// Every variant must fall inside the requests contract's reserved range so
+    /// it cannot collide with another contract's error codes.
+    #[test]
+    fn all_discriminants_within_reserved_range() {
+        let all = [
+            ContractError::AlreadyInitialized,
+            ContractError::NotInitialized,
+            ContractError::Unauthorized,
+            ContractError::InvalidTimestamp,
+            ContractError::InvalidQuantity,
+            ContractError::NotAuthorizedHospital,
+            ContractError::RequestNotFound,
+            ContractError::UnauthorizedStatusTransition,
+            ContractError::InvalidStatusTransition,
+            ContractError::NotAuthorizedBloodBank,
+            ContractError::NotAuthorizedRider,
+            ContractError::InvalidRequestStatus,
+            ContractError::NotRequestOwner,
+            ContractError::InvalidReason,
+            ContractError::ReservationAlreadySet,
+            ContractError::BatchTooLarge,
+            ContractError::FulfillingOrgAlreadySet,
+            ContractError::PaymentsContractNotSet,
+            ContractError::ContractPaused,
+            ContractError::ReservationNotFound,
+            ContractError::ReservationRequestMismatch,
+            ContractError::ReservationOwnerMismatch,
+            ContractError::ReservationRequired,
+            ContractError::InventoryReleaseFailed,
+            ContractError::RequestNotExpired,
+            ContractError::CoordinatorContractNotSet,
+            ContractError::IdentityCallFailed,
+        ];
+
+        for variant in all {
+            let code = variant as u32;
+            assert!(
+                (REQUESTS_RANGE_START..=REQUESTS_RANGE_END).contains(&code),
+                "ContractError::{:?} has discriminant {}, outside the requests reserved range {}..={}",
+                variant,
+                code,
+                REQUESTS_RANGE_START,
+                REQUESTS_RANGE_END
+            );
+        }
+    }
 }

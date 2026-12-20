@@ -90,6 +90,8 @@ Contract addresses are written to `.contract-ids.json` after deployment.
 
 ### Contract References
 
+The canonical contract documentation for this crate lives in `lifebank-soroban/docs/contracts/`.
+
 - [docs/contracts/coordinator.md](docs/contracts/coordinator.md) — workflow orchestration
 - [docs/contracts/identity.md](docs/contracts/identity.md) — organization registry and delivery verification
 - [docs/contracts/inventory.md](docs/contracts/inventory.md) — blood unit registration and tracking
@@ -100,3 +102,9 @@ Contract addresses are written to `.contract-ids.json` after deployment.
 - [docs/contracts/delivery.md](docs/contracts/delivery.md) — delivery compliance attestation
 - [docs/contracts/temperature.md](docs/contracts/temperature.md) — cold-chain monitoring
 - [docs/contracts/analytics.md](docs/contracts/analytics.md) — periodic metrics and counters
+- [docs/contracts/deploy-setup.md](docs/contracts/deploy-setup.md) — deployment setup notes
+- [docs/contracts/lifebank-alignment.md](docs/contracts/lifebank-alignment.md) — alignment with the Lifebank platform
+
+### Error Codes
+
+- [docs/error-codes.md](docs/error-codes.md) — cross-contract error code registry (reserved ranges, names, meanings)
