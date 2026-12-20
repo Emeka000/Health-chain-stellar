@@ -14,8 +14,15 @@ pub enum MatchingError {
     InvalidRequest = 611,
 
     // Inventory errors (620-629)
+    /// Reserved; not returned. Inventory call failures return
+    /// `InventoryUnavailable`.
     InventoryCallFailed = 620,
     NoUnitsAvailable = 621,
+    /// A call to the configured inventory contract failed (contract missing
+    /// or paused, entrypoint absent or renamed, trap, or a result that does
+    /// not decode). Matching cannot tell whether compatible blood exists, so
+    /// it fails instead of reporting an empty match.
+    InventoryUnavailable = 622,
 
     // Circuit breaker (630)
     ContractPaused = 630,

@@ -20,10 +20,43 @@ pub struct PaymentsContractSet {
     pub payments_contract: Address,
 }
 
+#[contractevent(topics = ["coordinator_contract_set"], data_format = "single-value")]
+pub struct CoordinatorContractSet {
+    pub coordinator_contract: Address,
+}
+
+#[contractevent(topics = ["identity_contract_set"], data_format = "single-value")]
+pub struct IdentityContractSet {
+    pub identity_contract: Address,
+}
+
 #[contractevent(topics = ["request_cancelled"], data_format = "vec")]
 pub struct RequestCancelled {
     pub request_id: u64,
     pub actor: Address,
+    pub timestamp: u64,
+}
+
+/// Emitted when `expire_request` closes an overdue request. The request's
+/// status becomes `Cancelled`; this event (and the history entry reason)
+/// distinguish an expiry from a manual cancellation.
+#[contractevent(topics = ["request_expired"], data_format = "vec")]
+pub struct RequestExpired {
+    pub request_id: u64,
+    pub required_by_timestamp: u64,
+    pub released_reservation: bool,
+    pub timestamp: u64,
+}
+
+/// Emitted when an `InProgress` request's delivery fails and it is sent back
+/// to `Approved` (retry with a new rider) or `Rejected` (units compromised).
+#[contractevent(topics = ["delivery_failed"], data_format = "vec")]
+pub struct DeliveryFailed {
+    pub request_id: u64,
+    pub actor: Address,
+    pub rider: Option<Address>,
+    pub new_status: RequestStatus,
+    pub reservation_compromised: bool,
     pub timestamp: u64,
 }
 
@@ -121,10 +154,60 @@ pub fn emit_payments_contract_set(env: &Env, payments_contract: &Address) {
     .publish(env);
 }
 
+pub fn emit_identity_contract_set(env: &Env, identity_contract: &Address) {
+    IdentityContractSet {
+        identity_contract: identity_contract.clone(),
+    }
+    .publish(env);
+}
+
+pub fn emit_coordinator_contract_set(env: &Env, coordinator_contract: &Address) {
+    CoordinatorContractSet {
+        coordinator_contract: coordinator_contract.clone(),
+    }
+    .publish(env);
+}
+
 pub fn emit_request_cancelled(env: &Env, request_id: u64, actor: &Address, timestamp: u64) {
     RequestCancelled {
         request_id,
         actor: actor.clone(),
+        timestamp,
+    }
+    .publish(env);
+}
+
+pub fn emit_request_expired(
+    env: &Env,
+    request_id: u64,
+    required_by_timestamp: u64,
+    released_reservation: bool,
+    timestamp: u64,
+) {
+    RequestExpired {
+        request_id,
+        required_by_timestamp,
+        released_reservation,
+        timestamp,
+    }
+    .publish(env);
+}
+
+pub fn emit_delivery_failed(
+    env: &Env,
+    request_id: u64,
+    actor: &Address,
+    rider: Option<Address>,
+    new_status: RequestStatus,
+    reservation_compromised: bool,
+    timestamp: u64,
+) {
+    DeliveryFailed {
+        request_id,
+        actor: actor.clone(),
+        rider,
+        new_status,
+        reservation_compromised,
         timestamp,
     }
     .publish(env);
@@ -258,6 +341,7 @@ pub fn emit_rider_assigned(
 /// Returns the topic symbols emitted by the role-change and rider-assignment
 /// events, so callers and tests can reference them without duplicating
 /// string literals.
+#[allow(dead_code)]
 pub fn role_event_topics(env: &Env) -> [Symbol; 7] {
     [
         Symbol::new(env, "hospital_authorized"),

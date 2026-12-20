@@ -4,25 +4,11 @@ use crate::{
     RequestStatus, Urgency,
 };
 use soroban_sdk::{
-    contract, contractimpl,
     testutils::{Address as _, Events as _, Ledger as _},
     Address, Env, String,
 };
 
-/// Minimal inventory mock so cross-contract release calls don't panic.
-#[contract]
-struct MockInventory;
-
-#[contractimpl]
-impl MockInventory {
-    pub fn release_reservation(_env: Env, _caller: Address, _reservation_id: u64) {}
-    pub fn release_reservation_by_contract(
-        _env: Env,
-        _authorized_contract: Address,
-        _reservation_id: u64,
-    ) {
-    }
-}
+use crate::test_utils::{seed_reservation, MockInventory};
 
 fn create_uninitialized_contract<'a>() -> (Env, RequestContractClient<'a>, Address) {
     let env = Env::default();
@@ -143,6 +129,32 @@ fn test_create_request_success() {
     assert_eq!(request.status, RequestStatus::Pending);
     assert_eq!(request.fulfilled_quantity_ml, 0);
     assert_eq!(request.assigned_units.len(), 0);
+}
+
+#[test]
+fn test_is_request_approved_checks_existence_and_status() {
+    let (env, client, _contract_id, admin, _inventory_contract) = create_initialized_contract();
+    let hospital = authorize_hospital(&env, &client);
+    env.ledger().set_timestamp(1_000);
+
+    assert!(!client.is_request_approved(&999));
+    let request_id = client.create_request(
+        &hospital,
+        &BloodType::APositive,
+        &BloodComponent::WholeBlood,
+        &450u32,
+        &Urgency::Urgent,
+        &1_600u64,
+    );
+    assert!(!client.is_request_approved(&request_id));
+
+    client.update_request_status(
+        &admin,
+        &request_id,
+        &RequestStatus::Approved,
+        &String::from_str(&env, "Approved for reservation"),
+    );
+    assert!(client.is_request_approved(&request_id));
 }
 
 #[test]
@@ -476,7 +488,7 @@ fn test_revoke_rider_emits_event() {
 
 #[test]
 fn test_assign_rider_emits_event() {
-    let (env, client, _contract_id, _admin, _inventory_contract) = create_initialized_contract();
+    let (env, client, _contract_id, admin, _inventory_contract) = create_initialized_contract();
     let hospital = authorize_hospital(&env, &client);
     let rider = Address::generate(&env);
     client.authorize_rider(&rider);
@@ -490,7 +502,14 @@ fn test_assign_rider_emits_event() {
         &9_500u64,
     );
 
-    client.assign_rider(&rider, &request_id);
+    // assign_rider only accepts Approved requests.
+    client.update_request_status(
+        &admin,
+        &request_id,
+        &RequestStatus::Approved,
+        &String::from_str(&env, "Approved"),
+    );
+    client.assign_rider(&admin, &request_id, &rider);
 
     let events = env.events().all();
     let last = events.last().unwrap();
@@ -519,6 +538,13 @@ fn test_cancel_request_with_reservation_id() {
     );
 
     let reservation_id = 42u64;
+    seed_reservation(
+        &env,
+        &client,
+        reservation_id,
+        request_id,
+        &Address::generate(&env),
+    );
     client.set_reservation_id(&admin, &request_id, &reservation_id);
 
     client.cancel_request(

@@ -83,7 +83,7 @@ mod request_client {
         pub fulfilled_quantity_ml: u32,
         pub reservation_id: Option<u64>,
         pub fulfilled_by: Option<Address>,
-        pub history: Vec<RequestHistoryEntry>,
+        pub history_len: u32,
     }
 
     #[contractclient(name = "RequestContractClient")]
@@ -195,6 +195,16 @@ pub struct Organization {
     pub location_hash: BytesN<32>,
 }
 
+/// One entry of an org type's top-rated board (`DataKey::TopRated`).
+/// `rating` mirrors `Organization::rating` and is kept in step by every write
+/// that changes an organization's rating or verification status.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TopRatedEntry {
+    pub org_id: Address,
+    pub rating: u32,
+}
+
 /// One page of `get_verified_organizations`. `next_start` is the index to
 /// pass as `start` for the following page, or None once the list is exhausted.
 #[contracttype]
@@ -209,6 +219,13 @@ pub struct VerifiedOrgPage {
 const MAX_VERIFIED_SCAN: u32 = 200;
 /// Maximum number of organizations one `get_verified_organizations` call returns.
 const MAX_VERIFIED_RESULTS: u32 = 50;
+
+/// Size of each org type's top-rated board, and the most results
+/// `get_top_rated_organizations` returns.
+const TOP_RATED_CAP: u32 = 50;
+
+/// Organizations processed per `rebuild_top_rated` call.
+const TOP_RATED_REBUILD_SCAN: u32 = 50;
 
 #[contractevent(topics = ["org_registered"], data_format = "vec")]
 #[derive(Clone, Debug)]
@@ -389,6 +406,8 @@ pub enum DataKey {
     Paused,
     // Address of the requests contract used to verify interactions before rating
     RequestsContract,
+    // Bounded, rating-sorted board of verified orgs per type (Vec<TopRatedEntry>)
+    TopRated(OrgType),
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +418,76 @@ pub enum DataKey {
 pub struct IdentityContract;
 
 impl IdentityContract {
+    /// Put `org` at its place on `board` (rating descending, at most
+    /// TOP_RATED_CAP entries), or take it off if it is not verified. An org
+    /// that ties existing entries goes after them. Returns whether `board`
+    /// changed.
+    fn place_on_board(board: &mut Vec<TopRatedEntry>, org: &Organization) -> bool {
+        let mut changed = false;
+        for i in 0..board.len() {
+            if board.get(i).unwrap().org_id == org.id {
+                board.remove(i);
+                changed = true;
+                break;
+            }
+        }
+        if org.verified {
+            let mut pos = board.len();
+            for j in 0..board.len() {
+                if org.rating > board.get(j).unwrap().rating {
+                    pos = j;
+                    break;
+                }
+            }
+            if pos < TOP_RATED_CAP {
+                board.insert(
+                    pos,
+                    TopRatedEntry {
+                        org_id: org.id.clone(),
+                        rating: org.rating,
+                    },
+                );
+                if board.len() > TOP_RATED_CAP {
+                    board.pop_back();
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn load_top_rated(env: &Env, org_type: &OrgType) -> Vec<TopRatedEntry> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::TopRated(org_type.clone()))
+            .unwrap_or(Vec::new(env))
+    }
+
+    fn store_top_rated(env: &Env, org_type: &OrgType, board: &Vec<TopRatedEntry>) {
+        let key = DataKey::TopRated(org_type.clone());
+        env.storage().persistent().set(&key, board);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
+    /// Bring `org`'s top-rated board entry in line with its stored rating and
+    /// verification status. Called by every write that changes either one.
+    pub(crate) fn sync_top_rated(env: &Env, org: &Organization) {
+        let mut board = Self::load_top_rated(env, &org.org_type);
+        if Self::place_on_board(&mut board, org) {
+            Self::store_top_rated(env, &org.org_type, &board);
+        }
+    }
+
+    /// Keep the instance entry (admin, paused flag, org counter, requests
+    /// contract) alive. Called from every entrypoint, including reads.
+    fn bump_instance_ttl(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
     /// Check whether an address has a given non-expired role.
     fn has_role_internal(env: Env, account: Address, role: Role) -> bool {
         let key = DataKey::AddressRoles(account);
@@ -502,6 +591,7 @@ impl IdentityContract {
 impl IdentityContract {
     /// Initialize the contract with an admin
     pub fn initialize(env: Env, admin: Address) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         if Self::is_initialized(env.clone()) {
             return Err(Error::AlreadyInitialized);
@@ -517,7 +607,8 @@ impl IdentityContract {
     }
 
     /// Get contract version
-    pub fn version(_env: Env) -> u32 {
+    pub fn version(env: Env) -> u32 {
+        Self::bump_instance_ttl(&env);
         CONTRACT_VERSION
     }
 
@@ -527,8 +618,9 @@ impl IdentityContract {
         admin: Address,
         new_wasm_hash: BytesN<32>,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
 
         env.deployer().update_current_contract_wasm(new_wasm_hash.clone());
 
@@ -540,8 +632,9 @@ impl IdentityContract {
     /// Propose a new admin. The current admin must authorize this call; the
     /// proposed admin must then call `accept_admin` to complete the transfer.
     pub fn propose_admin(env: Env, admin: Address, new_admin: Address) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
 
         env.storage()
             .instance()
@@ -558,6 +651,7 @@ impl IdentityContract {
 
     /// Accept a pending admin transfer. Only the proposed admin may call this.
     pub fn accept_admin(env: Env, new_admin: Address) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         new_admin.require_auth();
 
         let pending: Address = env
@@ -582,7 +676,7 @@ impl IdentityContract {
         // Grant the Admin role to the new admin and drop it from the previous
         // admin so the role set stays consistent with the primary admin key.
         Self::grant_role_internal(&env, new_admin.clone(), Role::Admin);
-        Self::revoke_admin_role_internal(&env, &previous_admin);
+        Self::revoke_role_internal(&env, &previous_admin, &Role::Admin);
 
         AdminTransferred {
             previous_admin,
@@ -595,27 +689,31 @@ impl IdentityContract {
 
     /// Return the pending admin, if any.
     pub fn get_pending_admin(env: Env) -> Option<Address> {
+        Self::bump_instance_ttl(&env);
         env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
     /// Pause all state-mutating functions. Admin only.
     pub fn pause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &true);
         Ok(())
     }
 
     /// Unpause the contract. Admin only.
     pub fn unpause(env: Env, admin: Address) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
-        Self::require_role(&env, &admin, Role::Admin)?;
+        Self::require_primary_admin(&env, &admin)?;
         env.storage().instance().set(&DataKey::Paused, &false);
         Ok(())
     }
 
     /// Returns whether the contract is currently paused.
     pub fn is_paused(env: Env) -> bool {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .instance()
             .get(&DataKey::Paused)
@@ -635,10 +733,12 @@ impl IdentityContract {
     }
 
     pub fn is_initialized(env: Env) -> bool {
+        Self::bump_instance_ttl(&env);
         env.storage().instance().has(&DataKey::Admin)
     }
 
     pub fn get_admin(env: Env) -> Result<Address, Error> {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .instance()
             .get(&DataKey::Admin)
@@ -651,6 +751,7 @@ impl IdentityContract {
         admin: Address,
         requests_contract: Address,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_role(&env, &admin, Role::Admin)?;
         env.storage()
@@ -660,6 +761,7 @@ impl IdentityContract {
     }
 
     pub fn get_org_counter(env: Env) -> Result<u32, Error> {
+        Self::bump_instance_ttl(&env);
         if !Self::is_initialized(env.clone()) {
             return Err(Error::Unauthorized);
         }
@@ -681,6 +783,7 @@ impl IdentityContract {
         location_hash: BytesN<32>,
         document_hashes: Vec<BytesN<32>>,
     ) -> Result<Address, Error> {
+        Self::bump_instance_ttl(&env);
         owner.require_auth();
         Self::require_not_paused(&env)?;
 
@@ -731,12 +834,7 @@ impl IdentityContract {
             .persistent()
             .extend_ttl(&docs_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
-        // Assign role
-        let role = match org_type.clone() {
-            OrgType::BloodBank => Role::BloodBank,
-            OrgType::Hospital => Role::Hospital,
-        };
-        Self::grant_role_internal(&env, org_id.clone(), role);
+        // Operational role is granted on verification, not here (see verification.rs).
 
         // Add to type index
         let type_key = DataKey::OrgTypeList(org_type.clone());
@@ -765,6 +863,7 @@ impl IdentityContract {
 
     /// Admin-only public entrypoint for granting a role to an address.
     pub fn grant_role(env: Env, admin: Address, address: Address, role: Role) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_role(&env, &admin, Role::Admin)?;
         Self::grant_role_internal(&env, address, role);
@@ -780,6 +879,7 @@ impl IdentityContract {
         role: Role,
         expires_at: Option<u64>,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_role(&env, &admin, Role::Admin)?;
@@ -824,6 +924,7 @@ impl IdentityContract {
         address: Address,
         role: Role,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_role(&env, &admin, Role::Admin)?;
@@ -860,6 +961,7 @@ impl IdentityContract {
         admin: Address,
         address: Address,
     ) -> Result<u32, Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_role(&env, &admin, Role::Admin)?;
 
@@ -868,6 +970,7 @@ impl IdentityContract {
 
     /// Get all role grants for an address (including expired until cleaned up).
     pub fn get_roles(env: Env, address: Address) -> Vec<RoleGrant> {
+        Self::bump_instance_ttl(&env);
         let key = DataKey::AddressRoles(address);
         env.storage()
             .persistent()
@@ -920,15 +1023,23 @@ impl IdentityContract {
             .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
-    /// Internal helper to drop the `Admin` role from an address (no auth check).
-    fn revoke_admin_role_internal(env: &Env, address: &Address) {
+    /// The operational role an organization type receives once verified.
+    fn org_role(org_type: &OrgType) -> Role {
+        match org_type {
+            OrgType::BloodBank => Role::BloodBank,
+            OrgType::Hospital => Role::Hospital,
+        }
+    }
+
+    /// Internal helper to drop a role from an address (no auth check).
+    fn revoke_role_internal(env: &Env, address: &Address, role: &Role) {
         let key = DataKey::AddressRoles(address.clone());
         if let Some(roles) = env
             .storage()
             .persistent()
             .get::<DataKey, Vec<RoleGrant>>(&key)
         {
-            let roles = Self::remove_role_from_vec(env, roles, &Role::Admin);
+            let roles = Self::remove_role_from_vec(env, roles, role);
             if roles.is_empty() {
                 env.storage().persistent().remove(&key);
             } else {
@@ -942,6 +1053,7 @@ impl IdentityContract {
 
     /// Get the primary role of an address (first role in the sorted vec, if any).
     pub fn get_role(env: Env, address: Address) -> Option<Role> {
+        Self::bump_instance_ttl(&env);
         let key = DataKey::AddressRoles(address);
         let roles: Vec<RoleGrant> = env
             .storage()
@@ -957,11 +1069,13 @@ impl IdentityContract {
 
     /// Get organization by ID
     pub fn get_organization(env: Env, org_id: Address) -> Option<Organization> {
+        Self::bump_instance_ttl(&env);
         env.storage().persistent().get(&DataKey::Org(org_id))
     }
 
     /// Check if an address has a given non-expired role (lazily drops expired grants)
     pub fn has_role(env: Env, account: Address, role: Role) -> bool {
+        Self::bump_instance_ttl(&env);
         Self::cleanup_expired_roles_internal(&env, &account);
         Self::has_role_internal(env, account, role)
     }
@@ -975,12 +1089,26 @@ impl IdentityContract {
         }
     }
 
+    fn require_primary_admin(env: &Env, account: &Address) -> Result<(), Error> {
+        let primary_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::Unauthorized)?;
+        if &primary_admin == account {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+
     /// Return all organizations of the given type (up to max_results)
     pub fn get_organizations_by_type(
         env: Env,
         org_type: OrgType,
         max_results: u32,
     ) -> Vec<Organization> {
+        Self::bump_instance_ttl(&env);
         let list: Vec<Address> = env
             .storage()
             .persistent()
@@ -1011,6 +1139,7 @@ impl IdentityContract {
         start: u32,
         max_results: u32,
     ) -> VerifiedOrgPage {
+        Self::bump_instance_ttl(&env);
         let list: Vec<Address> = env
             .storage()
             .persistent()
@@ -1043,6 +1172,7 @@ impl IdentityContract {
 
     /// Return the rating of an organization (0 if not found)
     pub fn get_organization_rating(env: Env, org_id: Address) -> u32 {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .persistent()
             .get::<DataKey, Organization>(&DataKey::Org(org_id))
@@ -1050,54 +1180,101 @@ impl IdentityContract {
             .unwrap_or(0)
     }
 
-    /// Return up to `limit` top-rated verified organizations of the given type.
-    /// Enforces a hard cap of 50 results. Walks every verified organization
-    /// page by page and keeps a bounded, rating-sorted buffer of the best
-    /// `take` entries, so the ranking covers the whole registry, not just the
-    /// first registered organizations. Ties keep registration order.
+    /// Return up to `limit` top-rated verified organizations of the given
+    /// type, highest rating first. Enforces a hard cap of 50 results.
+    ///
+    /// Reads the type's top-rated board (one entry, at most TOP_RATED_CAP
+    /// orgs) and then each returned organization, so the cost is bounded by
+    /// `limit`, not by the number of registered organizations (#1986). The
+    /// board is updated whenever a rating is submitted or an organization is
+    /// verified or unverified. Ties are ordered by when each organization
+    /// reached its current rating, earliest first.
+    ///
+    /// The board holds the best TOP_RATED_CAP organizations. If a member's
+    /// rating falls, an org below the cut-off re-enters only on its own next
+    /// rating or verification change; `rebuild_top_rated` recomputes the
+    /// board exactly. Off-chain consumers can rank the full registry from the
+    /// `OrgRated` / verification events.
     pub fn get_top_rated_organizations(
         env: Env,
         org_type: OrgType,
         limit: u32,
     ) -> Vec<Organization> {
-        const CAP: u32 = 50;
-        let take = limit.min(CAP);
+        Self::bump_instance_ttl(&env);
+        let take = limit.min(TOP_RATED_CAP);
         let mut results: Vec<Organization> = Vec::new(&env);
         if take == 0 {
             return results;
         }
 
-        let mut start = 0;
-        loop {
-            let page =
-                Self::get_verified_organizations(env.clone(), org_type.clone(), start, CAP);
-            for i in 0..page.items.len() {
-                let org = page.items.get(i).unwrap();
-                // Insert before the first entry with a lower rating
-                let mut pos = results.len();
-                for j in 0..results.len() {
-                    if org.rating > results.get(j).unwrap().rating {
-                        pos = j;
-                        break;
-                    }
-                }
-                if pos < take {
-                    results.insert(pos, org);
-                    if results.len() > take {
-                        results.pop_back();
-                    }
-                }
+        let board = Self::load_top_rated(&env, &org_type);
+        for i in 0..board.len() {
+            if results.len() >= take {
+                break;
             }
-            match page.next_start {
-                Some(next) => start = next,
-                None => break,
+            let entry = board.get(i).unwrap();
+            if let Some(org) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Organization>(&DataKey::Org(entry.org_id))
+            {
+                if org.verified {
+                    results.push_back(org);
+                }
             }
         }
         results
     }
 
+    /// Admin only: recompute part of `org_type`'s top-rated board from the
+    /// stored organizations. Processes at most TOP_RATED_REBUILD_SCAN entries
+    /// of the type's registration list from `start` and returns the index to
+    /// continue from, or None once the list is done.
+    ///
+    /// Run it from `start = 0` until it returns None after upgrading from a
+    /// version without the board, or to repair the cut-off described on
+    /// `get_top_rated_organizations`. Repeating it is safe.
+    pub fn rebuild_top_rated(
+        env: Env,
+        admin: Address,
+        org_type: OrgType,
+        start: u32,
+    ) -> Result<Option<u32>, Error> {
+        Self::bump_instance_ttl(&env);
+        admin.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_role(&env, &admin, Role::Admin)?;
+
+        let list: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::OrgTypeList(org_type.clone()))
+            .unwrap_or(Vec::new(&env));
+        let end = start.saturating_add(TOP_RATED_REBUILD_SCAN).min(list.len());
+
+        let mut board = Self::load_top_rated(&env, &org_type);
+        let mut changed = false;
+        let mut i = start;
+        while i < end {
+            if let Some(org) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Organization>(&DataKey::Org(list.get(i).unwrap()))
+            {
+                changed |= Self::place_on_board(&mut board, &org);
+            }
+            i += 1;
+        }
+        if changed {
+            Self::store_top_rated(&env, &org_type, &board);
+        }
+
+        Ok(if end < list.len() { Some(end) } else { None })
+    }
+
     /// Verify an organization (admin only)
     pub fn verify_organization(env: Env, admin: Address, org_id: Address) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         <verification::VerificationImpl as verification::VerificationTrait>::verify_organization(
             env, admin, org_id,
         )?;
@@ -1111,6 +1288,7 @@ impl IdentityContract {
         org_id: Address,
         reason: String,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         <verification::VerificationImpl as verification::VerificationTrait>::unverify_organization(
             env, admin, org_id, reason,
         )?;
@@ -1122,6 +1300,7 @@ impl IdentityContract {
         env: Env,
         org_id: Address,
     ) -> Result<verification::VerificationMetadata, Error> {
+        Self::bump_instance_ttl(&env);
         <verification::VerificationImpl as verification::VerificationTrait>::get_verification_metadata(
             env, org_id,
         )
@@ -1129,6 +1308,7 @@ impl IdentityContract {
 
     /// Check if an organization is verified
     pub fn is_organization_verified(env: Env, org_id: Address) -> Result<bool, Error> {
+        Self::bump_instance_ttl(&env);
         <verification::VerificationImpl as verification::VerificationTrait>::is_organization_verified(
             env, org_id,
         )
@@ -1136,6 +1316,7 @@ impl IdentityContract {
 
     /// Get the verification timestamp of an organization
     pub fn get_verification_timestamp(env: Env, org_id: Address) -> Result<Option<u64>, Error> {
+        Self::bump_instance_ttl(&env);
         <verification::VerificationImpl as verification::VerificationTrait>::get_verification_timestamp(
             env, org_id,
         )
@@ -1147,6 +1328,7 @@ impl IdentityContract {
         org_id: Address,
         limit: u32,
     ) -> Result<Vec<verification::VerificationEvent>, Error> {
+        Self::bump_instance_ttl(&env);
         <verification::VerificationImpl as verification::VerificationTrait>::get_verification_events(
             env, org_id, limit,
         )
@@ -1158,6 +1340,7 @@ impl IdentityContract {
         admin: Address,
         org_ids: Vec<Address>,
     ) -> Result<u32, Error> {
+        Self::bump_instance_ttl(&env);
         <verification::VerificationImpl as verification::VerificationTrait>::batch_verify_organizations(
             env, admin, org_ids,
         )
@@ -1170,6 +1353,7 @@ impl IdentityContract {
         org_ids: Vec<Address>,
         reason: String,
     ) -> Result<u32, Error> {
+        Self::bump_instance_ttl(&env);
         <verification::VerificationImpl as verification::VerificationTrait>::batch_revoke_organizations(
             env, admin, org_ids, reason,
         )
@@ -1187,6 +1371,7 @@ impl IdentityContract {
         rating: u32,
         request_id: u64,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         rater.require_auth();
         Self::require_not_paused(&env)?;
 
@@ -1219,6 +1404,7 @@ impl IdentityContract {
         env.storage()
             .persistent()
             .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        Self::sync_top_rated(&env, &organization);
 
         // Mark as rated
         env.storage().persistent().set(&rated_key, &true);
@@ -1252,6 +1438,7 @@ impl IdentityContract {
 
     /// Get a rating record for a given request and rater
     pub fn get_rating_record(env: Env, request_id: u64, rater: Address) -> Option<RatingRecord> {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .persistent()
             .get(&DataKey::RatingRecord(request_id, rater))
@@ -1313,6 +1500,7 @@ impl IdentityContract {
         org_id: Address,
         badge_type: BadgeType,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_role(&env, &admin, Role::Admin)?;
@@ -1365,6 +1553,7 @@ impl IdentityContract {
         org_id: Address,
         badge_type: BadgeType,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_role(&env, &admin, Role::Admin)?;
@@ -1403,6 +1592,7 @@ impl IdentityContract {
 
     /// Return all badges for an organization
     pub fn get_badges(env: Env, org_id: Address) -> Vec<BadgeRecord> {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .persistent()
             .get(&DataKey::OrgBadges(org_id))
@@ -1423,6 +1613,7 @@ impl IdentityContract {
         quantity_delivered: u32,
         temperature_ok: bool,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         verifier.require_auth();
         Self::require_not_paused(&env)?;
 
@@ -1536,6 +1727,7 @@ impl IdentityContract {
         quantity_delivered: u32,
         temperature_ok: bool,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_role(&env, &admin, Role::Admin)?;
@@ -1603,6 +1795,7 @@ impl IdentityContract {
 
     /// Get a delivery proof by request ID
     pub fn get_delivery(env: Env, request_id: u64) -> Option<DeliveryProof> {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .persistent()
             .get(&DataKey::Delivery(request_id))
@@ -1610,6 +1803,7 @@ impl IdentityContract {
 
     /// Get the superseded delivery proofs for a request, oldest first.
     pub fn get_delivery_history(env: Env, request_id: u64) -> Vec<DeliveryProof> {
+        Self::bump_instance_ttl(&env);
         env.storage()
             .persistent()
             .get(&DataKey::DeliveryHistory(request_id))
@@ -1629,6 +1823,7 @@ impl IdentityContract {
         address: Address,
         scope: PermissionScope,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_role(&env, &admin, Role::Admin)?;
@@ -1664,6 +1859,7 @@ impl IdentityContract {
         address: Address,
         scope: PermissionScope,
     ) -> Result<(), Error> {
+        Self::bump_instance_ttl(&env);
         admin.require_auth();
         Self::require_not_paused(&env)?;
         Self::require_role(&env, &admin, Role::Admin)?;
@@ -1694,6 +1890,7 @@ impl IdentityContract {
 
     /// Check whether an address holds a specific permission scope.
     pub fn has_scope(env: Env, address: Address, scope: PermissionScope) -> bool {
+        Self::bump_instance_ttl(&env);
         let key = DataKey::AddressScopes(address);
         if let Some(scopes) = env
             .storage()
@@ -1711,6 +1908,7 @@ impl IdentityContract {
 
     /// Return all scopes granted to an address.
     pub fn get_scopes(env: Env, address: Address) -> Vec<PermissionScope> {
+        Self::bump_instance_ttl(&env);
         let key = DataKey::AddressScopes(address);
         env.storage()
             .persistent()

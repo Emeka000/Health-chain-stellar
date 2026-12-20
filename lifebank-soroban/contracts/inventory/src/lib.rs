@@ -10,9 +10,18 @@ mod validation;
 use crate::error::ContractError;
 use crate::types::{DataKey, Reservation, Role};
 
-pub use crate::types::{BloodStatus, BloodType, BloodUnit};
+pub use crate::types::{BloodComponent, BloodStatus, BloodType, BloodUnit};
 
 use soroban_sdk::{contract, contractimpl, Address, Env, Map, String, Vec};
+
+mod requests_client {
+    use soroban_sdk::{contractclient, Env};
+
+    #[contractclient(name = "RequestsContractClient")]
+    pub trait RequestsContractInterface {
+        fn is_request_approved(env: Env, request_id: u64) -> bool;
+    }
+}
 
 /// Cross-contract client for the authoritative HealthChainContract (BloodUnitRegistry).
 ///
@@ -75,7 +84,10 @@ pub struct InventoryContract;
 #[contractimpl]
 impl InventoryContract {
     const MAX_RESERVATION_DURATION_SECS: u64 = 86_400 * 7;
+    /// Minimum reservation window to prevent immediately expired reservations.
+    const MIN_RESERVATION_SECS: u64 = 60;
     const MAX_BATCH_SIZE: u32 = 50;
+    const MAX_UNITS_PER_RESERVATION: u32 = 50;
     const CONTRACT_VERSION: u32 = 1;
 
     /// Initialize the inventory contract
@@ -248,13 +260,40 @@ impl InventoryContract {
     ) -> Result<(), ContractError> {
         let assigned: Option<Address> = match role {
             Role::Rider => env.storage().persistent().get(&DataKey::UnitRider(unit_id)),
-            Role::Hospital => env.storage().persistent().get(&DataKey::UnitHospital(unit_id)),
+            Role::Hospital => env
+                .storage()
+                .persistent()
+                .get(&DataKey::UnitHospital(unit_id)),
             _ => None,
         };
         if assigned.as_ref() == Some(authorized_by) {
             Ok(())
         } else {
             Err(ContractError::Unauthorized)
+        }
+    }
+
+    /// Whether `address` is the trusted coordinator contract configured via
+    /// `set_coordinator_contract`.
+    fn is_coordinator_contract(env: &Env, address: &Address) -> bool {
+        let coordinator: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CoordinatorContractId);
+        coordinator.as_ref() == Some(address)
+    }
+
+    /// The coordinator may only drive the workflow transitions it owns:
+    /// reserve (`Reserved`), ship (`InTransit`), deliver (`Delivered`) and
+    /// release a rolled-back reservation (`Available`). Expiry, compromise and
+    /// disposal stay with the admin and the owning blood bank.
+    fn assert_coordinator_can_transition(new_status: &BloodStatus) -> Result<(), ContractError> {
+        match new_status {
+            BloodStatus::Available
+            | BloodStatus::Reserved
+            | BloodStatus::InTransit
+            | BloodStatus::Delivered => Ok(()),
+            _ => Err(ContractError::InsufficientRolePermission),
         }
     }
 
@@ -301,6 +340,7 @@ impl InventoryContract {
         bank_id: Address,
         serial_number: String,
         blood_type: BloodType,
+        component: crate::types::BloodComponent,
         quantity_ml: u32,
         donor_id: Option<Address>,
     ) -> Result<u64, ContractError> {
@@ -312,6 +352,7 @@ impl InventoryContract {
             bank_id,
             serial_number,
             blood_type,
+            component,
             quantity_ml,
             donor_id,
         )
@@ -322,6 +363,7 @@ impl InventoryContract {
         bank_id: Address,
         serial_number: String,
         blood_type: BloodType,
+        component: crate::types::BloodComponent,
         quantity_ml: u32,
         donor_id: Option<Address>,
     ) -> Result<u64, ContractError> {
@@ -380,11 +422,12 @@ impl InventoryContract {
         // are always consistent with the stored values.
         let current_time = env.ledger().timestamp();
         let expiration_timestamp =
-            current_time + (storage::BLOOD_SHELF_LIFE_DAYS * storage::SECONDS_PER_DAY);
+            current_time + (storage::shelf_life_days(component) * storage::SECONDS_PER_DAY);
 
         let blood_unit = BloodUnit {
             id: blood_unit_id,
             blood_type,
+            component,
             quantity_ml,
             bank_id: bank_id.clone(),
             donor_id: donor_id.clone(),
@@ -410,6 +453,7 @@ impl InventoryContract {
 
         // Update indexes for efficient querying
         storage::add_to_blood_type_index(&env, &blood_unit);
+        storage::add_to_available_blood_type_index(&env, &blood_unit);
         storage::add_to_bank_index(&env, &blood_unit);
         storage::add_to_status_index(&env, &blood_unit);
         storage::add_to_donor_index(&env, &blood_unit);
@@ -443,7 +487,10 @@ impl InventoryContract {
         storage::get_blood_unit(&env, blood_unit_id).ok_or(ContractError::NotFound)
     }
 
-    /// Return all blood unit IDs indexed under `blood_type`, across all index pages.
+    /// Deprecated: returns every blood unit ID across all index pages and can
+    /// exceed ledger resource limits as registrations grow. Prefer the
+    /// `get_units_by_blood_type_page` API for bounded reads.
+    ///
     ///
     /// Fixes #1318: the matching contract's `InventoryContractInterface` declares
     /// this function but it was never exposed as a public entrypoint, causing every
@@ -511,6 +558,65 @@ impl InventoryContract {
         env.storage().persistent().get(&meta_key).unwrap_or(0u32)
     }
 
+    /// Return one page of currently available units for matching.
+    pub fn get_available_units_by_type_page(
+        env: Env,
+        blood_type: BloodType,
+        page: u32,
+    ) -> Vec<u64> {
+        let page_key = DataKey::AvailableBloodTypeIndexPage(blood_type, page);
+        env.storage()
+            .persistent()
+            .get(&page_key)
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// Return the last (highest) available-unit page for `blood_type`.
+    ///
+    /// The total page count is this value plus one, except that a newly
+    /// initialized empty index also returns zero and has an empty page zero.
+    pub fn get_available_type_page_count(env: Env, blood_type: BloodType) -> u32 {
+        let meta_key = DataKey::AvailableBloodTypeIndexMeta(blood_type);
+        env.storage().persistent().get(&meta_key).unwrap_or(0u32)
+    }
+
+    /// Backfill one page of the historical blood-type index into the available
+    /// index after upgrading from a version that did not maintain it.
+    ///
+    /// The admin should call this for every existing blood-type page before
+    /// relying on matching against the available index. It is safe to repeat.
+    pub fn backfill_available_type_page(
+        env: Env,
+        admin: Address,
+        blood_type: BloodType,
+        source_page: u32,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        if admin != storage::get_admin(&env) {
+            return Err(ContractError::Unauthorized);
+        }
+
+        let source_key = DataKey::BloodTypeIndexPage(blood_type, source_page);
+        let unit_ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&source_key)
+            .unwrap_or(Vec::new(&env));
+        for i in 0..unit_ids.len() {
+            let unit_id = unit_ids.get(i).ok_or(ContractError::NotFound)?;
+            let slot_key = DataKey::AvailableBloodTypeIndexSlot(unit_id);
+            if env.storage().persistent().has(&slot_key) {
+                continue;
+            }
+            if let Some(unit) = storage::get_blood_unit(&env, unit_id) {
+                if unit.status == BloodStatus::Available {
+                    storage::add_to_available_blood_type_index(&env, &unit);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn update_status(
         env: Env,
         unit_id: u64,
@@ -524,40 +630,49 @@ impl InventoryContract {
 
         let blood_unit = storage::get_blood_unit(&env, unit_id).ok_or(ContractError::NotFound)?;
 
-        // The owning blood bank acts with the implicit BloodBank role unless a
-        // different role was explicitly stored for it.
-        let role = match Self::get_role(&env, &authorized_by) {
-            Role::Unprivileged if authorized_by == blood_unit.bank_id => Role::BloodBank,
-            role => role,
-        };
-        Self::assert_can_transition(&role, &new_status)?;
+        if Self::is_coordinator_contract(&env, &authorized_by) {
+            // The trusted coordinator contract authorizes as itself: a direct
+            // sub-call satisfies `require_auth` for the invoking contract, so
+            // workflow steps (including the permissionless expire_workflow)
+            // need no inventory-admin signature.
+            Self::assert_coordinator_can_transition(&new_status)?;
+        } else {
+            // The owning blood bank acts with the implicit BloodBank role unless a
+            // different role was explicitly stored for it.
+            let role = match Self::get_role(&env, &authorized_by) {
+                Role::Unprivileged if authorized_by == blood_unit.bank_id => Role::BloodBank,
+                role => role,
+            };
+            Self::assert_can_transition(&role, &new_status)?;
 
-        // Allow the transition when:
-        //   (a) the caller is the admin, OR
-        //   (b) the caller is the owning blood bank, OR
-        //   (c) the caller holds a delegated role (Rider / Hospital) whose
-        //       permission to perform this specific transition was already
-        //       confirmed by assert_can_transition above, and who was assigned
-        //       to this unit by its owning bank (see assert_delegate_assigned).
-        //
-        // Without branch (c) a granted Rider / Hospital address could never
-        // pass this gate because their address is never equal to bank_id,
-        // making grant_role effectively dead code (issue #1316).
-        let delegated_role = matches!(role, Role::Rider | Role::Hospital);
-        if role != Role::Admin && authorized_by != blood_unit.bank_id && !delegated_role {
-            return Err(ContractError::Unauthorized);
-        }
-        if delegated_role {
-            Self::assert_delegate_assigned(&env, unit_id, &role, &authorized_by)?;
-        }
+            // Allow the transition when:
+            //   (a) the caller is the admin, OR
+            //   (b) the caller is the owning blood bank, OR
+            //   (c) the caller holds a delegated role (Rider / Hospital) whose
+            //       permission to perform this specific transition was already
+            //       confirmed by assert_can_transition above, and who was assigned
+            //       to this unit by its owning bank (see assert_delegate_assigned).
+            //
+            // Without branch (c) a granted Rider / Hospital address could never
+            // pass this gate because their address is never equal to bank_id,
+            // making grant_role effectively dead code (issue #1316).
+            let delegated_role = matches!(role, Role::Rider | Role::Hospital);
+            if role != Role::Admin && authorized_by != blood_unit.bank_id && !delegated_role {
+                return Err(ContractError::Unauthorized);
+            }
+            if delegated_role {
+                Self::assert_delegate_assigned(&env, unit_id, &role, &authorized_by)?;
+            }
 
-        // Reject a blood bank whose authorization has been revoked since it
-        // registered this unit. register_blood and reserve_blood gate on
-        // is_authorized_bank; update_status must enforce the same invariant so
-        // that authorize_bank(..., false) actually strips all write access.
-        if authorized_by == blood_unit.bank_id && !storage::is_authorized_bank(&env, &authorized_by)
-        {
-            return Err(ContractError::NotAuthorizedBloodBank);
+            // Reject a blood bank whose authorization has been revoked since it
+            // registered this unit. register_blood and reserve_blood gate on
+            // is_authorized_bank; update_status must enforce the same invariant so
+            // that authorize_bank(..., false) actually strips all write access.
+            if authorized_by == blood_unit.bank_id
+                && !storage::is_authorized_bank(&env, &authorized_by)
+            {
+                return Err(ContractError::NotAuthorizedBloodBank);
+            }
         }
 
         let mut blood_unit = blood_unit;
@@ -587,12 +702,29 @@ impl InventoryContract {
         // discards events from failed invocations, so no event is emitted here.
         validation::validate_status_transition(old_status, new_status)?;
 
+        // Aborted runs must say why the unit came back; the audit trail is the only record.
+        // Riders cannot reach this point for these transitions: assert_can_transition
+        // only lets a Rider move a unit to InTransit.
+        if old_status == BloodStatus::InTransit
+            && matches!(new_status, BloodStatus::Reserved | BloodStatus::Available)
+            && reason.as_ref().map_or(true, |r| r.is_empty())
+        {
+            return Err(ContractError::InvalidInput);
+        }
+
         blood_unit.status = new_status;
         storage::set_blood_unit(&env, &blood_unit);
+        // A reservation reference must not outlive its Reserved state. In
+        // particular, a later direct Available -> Reserved transition must
+        // not inherit an older reservation's recovery deadline.
+        if old_status == BloodStatus::Reserved {
+            storage::remove_unit_reservation(&env, unit_id);
+        }
 
         // Keep status index consistent: remove from old bucket, add to new bucket.
         storage::remove_from_status_index(&env, unit_id, old_status);
         storage::add_to_status_index(&env, &blood_unit);
+        storage::sync_available_blood_type_index(&env, &blood_unit, old_status);
 
         storage::record_status_change(
             &env,
@@ -622,6 +754,8 @@ impl InventoryContract {
     /// - `NotFound`: Blood unit with given ID doesn't exist
     /// - `NotUnitOwner`: `bank_id` does not own the unit
     /// - `NotAuthorizedBloodBank`: `bank_id` has been de-authorized
+    /// - `InvalidStatusTransition`: Unit is not `Available` or `Reserved`
+    /// - `InsufficientRolePermission`: Rider or hospital lacks the required role
     pub fn assign_delivery(
         env: Env,
         bank_id: Address,
@@ -639,6 +773,17 @@ impl InventoryContract {
         if !storage::is_authorized_bank(&env, &bank_id) {
             return Err(ContractError::NotAuthorizedBloodBank);
         }
+        if !matches!(
+            blood_unit.status,
+            BloodStatus::Available | BloodStatus::Reserved
+        ) {
+            return Err(ContractError::InvalidStatusTransition);
+        }
+        if Self::get_role(&env, &rider) != Role::Rider
+            || Self::get_role(&env, &hospital) != Role::Hospital
+        {
+            return Err(ContractError::InsufficientRolePermission);
+        }
 
         let rider_key = DataKey::UnitRider(unit_id);
         env.storage().persistent().set(&rider_key, &rider);
@@ -655,6 +800,8 @@ impl InventoryContract {
             storage::TTL_THRESHOLD,
             storage::TTL_EXTEND_TO,
         );
+
+        events::emit_delivery_assigned(&env, unit_id, &rider, &hospital);
 
         Ok(())
     }
@@ -786,6 +933,7 @@ impl InventoryContract {
 
             storage::remove_from_status_index(&env, unit_id, old_status);
             storage::add_to_status_index(&env, &blood_unit);
+            storage::sync_available_blood_type_index(&env, &blood_unit, old_status);
 
             storage::record_status_change(
                 &env,
@@ -811,6 +959,8 @@ impl InventoryContract {
         Ok(updated_count)
     }
 
+    /// Deprecated: reads every history page in one invocation. Prefer
+    /// `get_status_history_page` and `get_history_page_count`.
     pub fn get_status_history(env: Env, unit_id: u64) -> Vec<crate::types::StatusChangeHistory> {
         storage::get_status_history(&env, unit_id)
     }
@@ -843,6 +993,9 @@ impl InventoryContract {
         bank_id.require_auth();
         Self::require_not_paused(&env)?;
 
+        if entries.len() > Self::MAX_BATCH_SIZE {
+            return Err(ContractError::BatchTooLarge);
+        }
         if !env.storage().instance().has(&DataKey::Admin) {
             return Err(ContractError::NotInitialized);
         }
@@ -863,6 +1016,7 @@ impl InventoryContract {
                 bank_id.clone(),
                 serial_number,
                 blood_type,
+                BloodComponent::WholeBlood,
                 quantity_ml,
                 donor_id,
             )?;
@@ -875,7 +1029,7 @@ impl InventoryContract {
     ///
     /// All units must be `Available` and not expired. On success every unit is
     /// moved to `Reserved` and a time-bounded `Reservation` record is stored in
-    /// temporary storage (auto-purged by the ledger after `duration_seconds`).
+    /// persistent storage, with an independent durable recovery reference per unit.
     ///
     /// If a registry contract has been configured via [`set_registry_contract`],
     /// each unit's availability is also verified against the authoritative
@@ -897,6 +1051,10 @@ impl InventoryContract {
     /// - `BloodUnitExpired`: One or more units have expired (issue #845 fix)
     /// - `RegistryNotConfigured`: caller must set a registry contract first
     /// - `RegistryCallFailed`: the registry rejected the unit status check or update
+    /// - `EmptyReservation`: no unit IDs were supplied
+    /// - `ReservationDurationTooShort`: duration is below `MIN_RESERVATION_SECS`
+    /// - `RequestNotApproved`: configured requests contract does not recognize an approved request
+    /// - `RequestsCallFailed`: request validation call failed
     pub fn reserve_blood(
         env: Env,
         requester: Address,
@@ -935,8 +1093,32 @@ impl InventoryContract {
 
         let current_time = env.ledger().timestamp();
 
+        if unit_ids.is_empty() {
+            return Err(ContractError::EmptyReservation);
+        }
+        if unit_ids.len() > Self::MAX_UNITS_PER_RESERVATION {
+            return Err(ContractError::BatchTooLarge);
+        }
+        if duration_seconds < Self::MIN_RESERVATION_SECS {
+            return Err(ContractError::ReservationDurationTooShort);
+        }
         if duration_seconds > Self::MAX_RESERVATION_DURATION_SECS {
             return Err(ContractError::InvalidInput);
+        }
+
+        if let Some(requests_address) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::RequestsContractId)
+        {
+            let requests = requests_client::RequestsContractClient::new(&env, &requests_address);
+            let approved = requests
+                .try_is_request_approved(&request_id)
+                .map_err(|_| ContractError::RequestsCallFailed)?
+                .map_err(|_| ContractError::RequestsCallFailed)?;
+            if !approved {
+                return Err(ContractError::RequestNotApproved);
+            }
         }
 
         // ── Cross-contract synchronisation with BloodUnitRegistry ─────────────
@@ -1006,6 +1188,7 @@ impl InventoryContract {
             storage::set_blood_unit(&env, &unit);
             storage::remove_from_status_index(&env, unit_id, old_status);
             storage::add_to_status_index(&env, &unit);
+            storage::sync_available_blood_type_index(&env, &unit, old_status);
         }
 
         // ── Phase 2: sync each unit's status to the authoritative registry ────
@@ -1079,6 +1262,81 @@ impl InventoryContract {
         Ok(())
     }
 
+    /// Close a reservation by marking its units `Compromised` rather than
+    /// returning them to `Available`. Called by the trusted requests contract
+    /// when an InProgress request is rejected after a failed delivery
+    /// (cold-chain breach, accident, refused units): those units must not
+    /// re-enter matching.
+    ///
+    /// Same trust model as `release_reservation_by_contract`: the caller must
+    /// authorize as `authorized_contract`, which must equal the requests
+    /// contract configured via `set_requests_contract`.
+    ///
+    /// Units in `Reserved` or `InTransit` move to `Compromised`; units already
+    /// in a terminal or end-of-life state (`Delivered`, `Expired`,
+    /// `Compromised`, `Disposed`) or back in `Available` are left alone. The
+    /// reservation is removed. Returns the number of units compromised.
+    ///
+    /// # Errors
+    /// - `ContractPaused` if the contract is paused
+    /// - `Unauthorized` if `authorized_contract` is not the trusted requests contract
+    /// - `ReservationNotFound` if the reservation does not exist
+    pub fn compromise_reservation_by_ctr(
+        env: Env,
+        authorized_contract: Address,
+        reservation_id: u64,
+        reason: String,
+    ) -> Result<u32, ContractError> {
+        Self::require_not_paused(&env)?;
+        authorized_contract.require_auth();
+
+        let trusted: Option<Address> = env.storage().instance().get(&DataKey::RequestsContractId);
+        match trusted {
+            Some(ref requests_contract) if *requests_contract == authorized_contract => {}
+            _ => return Err(ContractError::Unauthorized),
+        }
+
+        let reservation = storage::get_reservation(&env, reservation_id)
+            .ok_or(ContractError::ReservationNotFound)?;
+
+        let mut compromised: u32 = 0;
+        for i in 0..reservation.unit_ids.len() {
+            let unit_id = reservation.unit_ids.get(i).ok_or(ContractError::NotFound)?;
+            if let Some(mut unit) = storage::get_blood_unit(&env, unit_id) {
+                let old_status = unit.status;
+                if !matches!(old_status, BloodStatus::Reserved | BloodStatus::InTransit) {
+                    continue;
+                }
+                unit.status = BloodStatus::Compromised;
+                storage::set_blood_unit(&env, &unit);
+                storage::remove_from_status_index(&env, unit_id, old_status);
+                storage::add_to_status_index(&env, &unit);
+                storage::record_status_change(
+                    &env,
+                    unit_id,
+                    old_status,
+                    BloodStatus::Compromised,
+                    &authorized_contract,
+                    Some(reason.clone()),
+                );
+                events::emit_status_change(
+                    &env,
+                    unit_id,
+                    old_status,
+                    BloodStatus::Compromised,
+                    &authorized_contract,
+                    Some(reason.clone()),
+                );
+                compromised += 1;
+            }
+        }
+
+        storage::remove_reservation(&env, reservation_id);
+        events::emit_reservation_compromised(&env, reservation_id, compromised);
+
+        Ok(compromised)
+    }
+
     /// Release a reservation, returning all units to `Available`.
     ///
     /// Can only be called by the original reserver or admin (external authorization).
@@ -1123,9 +1381,9 @@ impl InventoryContract {
     /// all of its units to `Available`.
     ///
     /// Permissionless, so units stranded in `Reserved` can be recovered without
-    /// per-unit admin action. Expired reservations remain in storage for a grace
-    /// period (see `storage::set_reservation`), so this can be called any time
-    /// after expiry.
+    /// per-unit admin action while the reservation is live or restored. If its
+    /// persistent entry has archived, call `release_unit_if_orphaned` for its
+    /// units instead; that path does not read the archived reservation entry.
     ///
     /// # Errors
     /// - `Paused` if the contract is paused
@@ -1147,6 +1405,57 @@ impl InventoryContract {
         Ok(())
     }
 
+    /// Permissionlessly release an expired reservation's unit without loading
+    /// the reservation, including when that entry has archived. The durable
+    /// per-unit reference binds the expiry and registry owner. Never releases
+    /// a newer reservation, or rolls back a unit that has already progressed.
+    /// Returns true only when Reserved became Available; repeated calls return
+    /// false. Missing references on legacy units are left untouched.
+    pub fn release_unit_if_orphaned(env: Env, unit_id: u64) -> Result<bool, ContractError> {
+        Self::require_not_paused(&env)?;
+        let reference = match storage::get_unit_reservation(&env, unit_id) {
+            Some(reference) => reference,
+            None => return Ok(false),
+        };
+        if env.ledger().timestamp() < reference.expiration_timestamp {
+            return Err(ContractError::ReservationNotExpired);
+        }
+        let mut unit = storage::get_blood_unit(&env, unit_id).ok_or(ContractError::NotFound)?;
+        let released = unit.status == BloodStatus::Reserved;
+        if released {
+            let caller = env.current_contract_address();
+            unit.status = BloodStatus::Available;
+            storage::set_blood_unit(&env, &unit);
+            storage::remove_from_status_index(&env, unit_id, BloodStatus::Reserved);
+            storage::add_to_status_index(&env, &unit);
+            storage::record_status_change(
+                &env,
+                unit_id,
+                BloodStatus::Reserved,
+                BloodStatus::Available,
+                &caller,
+                None,
+            );
+            events::emit_status_change(
+                &env,
+                unit_id,
+                BloodStatus::Reserved,
+                BloodStatus::Available,
+                &caller,
+                None,
+            );
+            let registry: Option<Address> =
+                env.storage().instance().get(&DataKey::RegistryContractId);
+            if let Some(registry) = registry {
+                if !registry_client::release_unit(&env, &registry, &reference.requester, unit_id) {
+                    return Err(ContractError::RegistryCallFailed);
+                }
+            }
+        }
+        storage::remove_unit_reservation(&env, unit_id);
+        Ok(released)
+    }
+
     /// Shared internal logic for releasing a reservation.
     /// `caller` is the address that actually triggered the release (admin,
     /// reserver, or requests contract) and is recorded in the audit trail
@@ -1162,12 +1471,24 @@ impl InventoryContract {
 
         for i in 0..reservation.unit_ids.len() {
             let unit_id = reservation.unit_ids.get(i).ok_or(ContractError::NotFound)?;
+            // An expired unit may have been recovered and reserved again before
+            // the old reservation record is cleaned up. Never release its new lock.
+            if let Some(reference) = storage::get_unit_reservation(env, unit_id) {
+                if reference.reservation_id != reservation_id {
+                    continue;
+                }
+            }
             if let Some(mut unit) = storage::get_blood_unit(env, unit_id) {
                 if unit.status == BloodStatus::Reserved {
                     unit.status = BloodStatus::Available;
                     storage::set_blood_unit(env, &unit);
                     storage::remove_from_status_index(env, unit_id, BloodStatus::Reserved);
                     storage::add_to_status_index(env, &unit);
+                    storage::sync_available_blood_type_index(
+                        env,
+                        &unit,
+                        BloodStatus::Reserved,
+                    );
                     storage::record_status_change(
                         env,
                         unit_id,
@@ -1196,6 +1517,7 @@ impl InventoryContract {
                     }
                 }
             }
+            storage::remove_unit_reservation(env, unit_id);
         }
 
         storage::remove_reservation(env, reservation_id);
@@ -1223,6 +1545,9 @@ impl InventoryContract {
 
         Self::require_not_paused(&env)?;
 
+        if batch.len() > Self::MAX_BATCH_SIZE {
+            return Err(ContractError::BatchTooLarge);
+        }
         if !storage::is_authorized_bank(&env, &requester) {
             return Err(ContractError::NotAuthorizedBloodBank);
         }
@@ -1310,6 +1635,107 @@ impl InventoryContract {
         env.storage().instance().get(&DataKey::RequestsContractId)
     }
 
+    /// Set the trusted coordinator contract address. Only admin can call this.
+    ///
+    /// Once set, this contract may pass its own address as `authorized_by` to
+    /// `update_status` / `mark_delivered` for the workflow transitions
+    /// (`Reserved`, `InTransit`, `Delivered`, `Available`). Any other address
+    /// is rejected regardless of `require_auth`.
+    ///
+    /// # Errors
+    /// - `Unauthorized`: caller is not the admin
+    pub fn set_coordinator_contract(
+        env: Env,
+        admin: Address,
+        coordinator_contract_id: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        let stored_admin = storage::get_admin(&env);
+        if admin != stored_admin {
+            return Err(ContractError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::CoordinatorContractId, &coordinator_contract_id);
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Get the configured coordinator contract address, if any.
+    pub fn get_coordinator_contract(env: Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CoordinatorContractId)
+    }
+
+    /// Configure the trusted temperature contract that can mark units
+    /// compromised following a sustained cold-chain excursion.
+    pub fn set_temperature_contract(
+        env: Env,
+        admin: Address,
+        temperature_contract_id: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        if admin != storage::get_admin(&env) {
+            return Err(ContractError::Unauthorized);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::TemperatureContractId, &temperature_contract_id);
+        storage::extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Apply a compromise transition requested by the configured temperature
+    /// contract. The status/history/event update is idempotent.
+    pub fn mark_compromised_by_temperature(
+        env: Env,
+        temperature_contract: Address,
+        unit_id: u64,
+    ) -> Result<(), ContractError> {
+        Self::require_not_paused(&env)?;
+        temperature_contract.require_auth();
+        let trusted: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::TemperatureContractId);
+        if trusted.as_ref() != Some(&temperature_contract) {
+            return Err(ContractError::Unauthorized);
+        }
+
+        let mut unit = storage::get_blood_unit(&env, unit_id).ok_or(ContractError::NotFound)?;
+        if unit.status == BloodStatus::Compromised {
+            return Ok(());
+        }
+        let old_status = unit.status;
+        validation::validate_status_transition(old_status, BloodStatus::Compromised)?;
+
+        unit.status = BloodStatus::Compromised;
+        storage::set_blood_unit(&env, &unit);
+        storage::remove_from_status_index(&env, unit_id, old_status);
+        storage::add_to_status_index(&env, &unit);
+        storage::sync_available_blood_type_index(&env, &unit, old_status);
+
+        let reason = String::from_str(&env, "Temperature violation streak reached threshold");
+        storage::record_status_change(
+            &env,
+            unit_id,
+            old_status,
+            BloodStatus::Compromised,
+            &temperature_contract,
+            Some(reason.clone()),
+        );
+        events::emit_status_change(
+            &env,
+            unit_id,
+            old_status,
+            BloodStatus::Compromised,
+            &temperature_contract,
+            Some(reason),
+        );
+        Ok(())
+    }
+
     /// Upgrade the contract to a new WASM hash. Only admin can call this.
     ///
     /// # Arguments
@@ -1337,5 +1763,7 @@ impl InventoryContract {
 mod test;
 #[cfg(test)]
 mod test_expiry_fix;
+#[cfg(test)]
+mod test_reservation_recovery;
 #[cfg(test)]
 mod test_security_fixes;

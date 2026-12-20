@@ -10,14 +10,18 @@ mod test;
 
 pub use error::MatchingError;
 pub use matching::{
-    compatible_donor_types, is_compatible, score_unit, select_units, sort_by_expiration,
+    compatible_donor_types, compatible_donor_types_for_component, is_compatible,
+    is_compatible_for_component, score_unit, select_units, select_units_for_component,
+    sort_by_expiration,
 };
 pub use types::{
     BloodComponent, BloodRequest, BloodStatus, BloodType, BloodUnit, DataKey, MatchKind,
     MatchResult, MatchedUnit, RequestHistoryEntry, RequestStatus, Urgency,
 };
 
-use soroban_sdk::{contract, contractclient, contractevent, contractimpl, Address, Env, Vec};
+use soroban_sdk::{
+    contract, contractclient, contractevent, contractimpl, Address, Env, Error, Vec,
+};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -39,6 +43,12 @@ const MAX_BATCH_SIZE: u32 = 50;
 /// every subsequent call would fail with `NotInitialized`.
 const INSTANCE_TTL_THRESHOLD: u32 = 100;
 const INSTANCE_TTL_EXTEND_TO: u32 = 518_400; // ~30 days at 5s ledgers
+
+/// `inventory_contract::ContractError::NotFound`. The only inventory error
+/// that means "this unit legitimately does not exist" (e.g. an index entry
+/// for a unit that was removed); matching skips such units. Every other
+/// failure is an outage and surfaces as `MatchingError::InventoryUnavailable`.
+const INVENTORY_ERR_NOT_FOUND: u32 = 121;
 
 // ---------------------------------------------------------------------------
 // Events
@@ -66,7 +76,8 @@ pub struct Unpaused {
 #[contractclient(name = "InventoryContractClient")]
 pub trait InventoryContractInterface {
     fn get_blood_unit(env: Env, blood_unit_id: u64) -> BloodUnit;
-    fn get_units_by_blood_type(env: Env, blood_type: BloodType) -> Vec<u64>;
+    fn get_available_units_by_type_page(env: Env, blood_type: BloodType, page: u32) -> Vec<u64>;
+    fn get_available_type_page_count(env: Env, blood_type: BloodType) -> u32;
 }
 
 /// Minimal interface we need from the requests contract.
@@ -189,12 +200,19 @@ impl MatchingContract {
     /// 1. Load the request from the requests contract.
     /// 2. Derive all compatible donor blood types (ABO/Rh matrix).
     /// 3. Fetch available units for each compatible type from inventory.
-    /// 4. Run `select_units` which:
+    /// 4. Run `select_units_for_component` which:
     ///    a. Filters to `Available` status only.
-    ///    b. Prefers exact blood-type matches over compatible ones.
-    ///    c. Within each tier, applies FIFO (oldest expiration first).
-    ///    d. Supports partial matching — returns whatever is available.
+    ///    b. Picks a single blood bank, preferring one that can fill the whole
+    ///       request, so the result can be passed to the coordinator's
+    ///       `allocate_units` as-is (it rejects `MixedBloodBanks`).
+    ///    c. Prefers exact blood-type matches over compatible ones.
+    ///    d. Within each tier, applies FIFO (oldest expiration first).
+    ///    e. Supports partial matching — returns whatever the chosen bank has.
     /// 5. Return a `MatchResult` with scores and partial-fulfillment flag.
+    ///
+    /// # Errors
+    /// - `InventoryUnavailable`: an inventory call failed. An outage is never
+    ///   reported as an empty match.
     pub fn match_request(env: Env, request_id: u64) -> Result<MatchResult, MatchingError> {
         let excluded: Vec<u64> = Vec::new(&env);
         Self::match_request_excluding(&env, request_id, &excluded)
@@ -211,8 +229,10 @@ impl MatchingContract {
     /// 3. Match each request in that order via `match_request_excluding`,
     ///    passing the unit ids already selected earlier in the batch so they
     ///    cannot be double-allocated.
-    /// 4. Requests that cannot be loaded or are not `Pending` are skipped
-    ///    instead of aborting the whole batch.
+    /// 4. Requests that cannot be loaded, are not `Pending`, or are past their
+    ///    `required_by_timestamp` are skipped instead of aborting the whole batch.
+    ///    An inventory failure (`InventoryUnavailable`) aborts the batch: it
+    ///    affects every request, and skipping would hide the outage.
     pub fn match_multiple_requests(
         env: Env,
         request_ids: Vec<u64>,
@@ -231,12 +251,13 @@ impl MatchingContract {
             .unwrap();
         let req_client = RequestsContractClient::new(&env, &req_addr);
 
-        // Load the requests we can, skipping invalid or non-Pending ones.
+        // Load the requests we can, skipping invalid, non-Pending or overdue ones.
+        let now = env.ledger().timestamp();
         let mut pending: Vec<BloodRequest> = Vec::new(&env);
         for i in 0..request_ids.len() {
             let request_id = request_ids.get(i).unwrap();
             if let Ok(Ok(request)) = req_client.try_get_request(&request_id) {
-                if request.status == RequestStatus::Pending {
+                if request.status == RequestStatus::Pending && !is_overdue(&request, now) {
                     pending.push_back(request);
                 }
             }
@@ -267,12 +288,18 @@ impl MatchingContract {
         let mut results: Vec<MatchResult> = Vec::new(&env);
         for i in 0..pending.len() {
             let request = pending.get(i).unwrap();
-            if let Ok(result) = Self::match_request_excluding(&env, request.id, &excluded) {
-                for k in 0..result.matched_units.len() {
-                    let unit = result.matched_units.get(k).unwrap();
-                    excluded.push_back(unit.blood_unit_id);
+            match Self::match_request_excluding(&env, request.id, &excluded) {
+                Ok(result) => {
+                    for k in 0..result.matched_units.len() {
+                        let unit = result.matched_units.get(k).unwrap();
+                        excluded.push_back(unit.unit_id);
+                    }
+                    results.push_back(result);
                 }
-                results.push_back(result);
+                Err(MatchingError::InventoryUnavailable) => {
+                    return Err(MatchingError::InventoryUnavailable);
+                }
+                Err(_) => {}
             }
         }
 
@@ -304,7 +331,11 @@ impl MatchingContract {
             .map_err(|_| MatchingError::RequestNotFound)?
             .map_err(|_| MatchingError::RequestNotFound)?;
 
-        if request.status != RequestStatus::Pending {
+        // An overdue request is matched as invalid even before someone calls the
+        // requests contract's permissionless `expire_request` on it.
+        if request.status != RequestStatus::Pending
+            || is_overdue(&request, env.ledger().timestamp())
+        {
             return Err(MatchingError::InvalidRequest);
         }
 
@@ -316,57 +347,103 @@ impl MatchingContract {
             .unwrap();
         let inv_client = InventoryContractClient::new(env, &inv_addr);
 
-        let compatible_types = compatible_donor_types(env, request.blood_type);
+        let compatible_types =
+            compatible_donor_types_for_component(env, request.blood_type, request.component);
         let now = env.ledger().timestamp();
 
         let mut candidates: Vec<BloodUnit> = Vec::new(env);
         for i in 0..compatible_types.len() {
+            if candidates.len() >= MAX_MATCH_CANDIDATES.try_into().unwrap() {
+                break;
+            }
             let bt = compatible_types.get(i).unwrap();
-            let unit_ids = inv_client
-                .try_get_units_by_blood_type(&bt)
-                .unwrap_or(Ok(Vec::new(env)))
-                .unwrap_or(Vec::new(env));
+            let last_page = inv_client
+                .try_get_available_type_page_count(&bt)
+                .map_err(|_| MatchingError::InventoryUnavailable)?
+                .map_err(|_| MatchingError::InventoryUnavailable)?;
 
-            for j in 0..unit_ids.len() {
+            for page in 0..=last_page {
                 if candidates.len() >= MAX_MATCH_CANDIDATES.try_into().unwrap() {
                     break;
                 }
-                let uid = unit_ids.get(j).unwrap();
-                if excluded.contains(uid) {
-                    continue;
-                }
-                if let Ok(Ok(unit)) = inv_client.try_get_blood_unit(&uid) {
-                    // Only usable units count toward the cap (#1457). The type
-                    // index also holds Reserved/Delivered/Expired/... units;
-                    // letting them fill the cap would hide Available units
-                    if unit.status == BloodStatus::Available {
+                let unit_ids = inv_client
+                    .try_get_available_units_by_type_page(&bt, &page)
+                    .map_err(|_| MatchingError::InventoryUnavailable)?
+                    .map_err(|_| MatchingError::InventoryUnavailable)?;
+
+                for j in 0..unit_ids.len() {
+                    if candidates.len() >= MAX_MATCH_CANDIDATES.try_into().unwrap() {
+                        break;
+                    }
+                    let uid = unit_ids.get(j).unwrap();
+                    if excluded.contains(uid) {
+                        continue;
+                    }
+                    let unit = match inv_client.try_get_blood_unit(&uid) {
+                        Ok(Ok(unit)) => unit,
+                        // Indexed but no longer stored: legitimately missing.
+                        Err(Ok(err))
+                            if err == Error::from_contract_error(INVENTORY_ERR_NOT_FOUND) =>
+                        {
+                            continue;
+                        }
+                        _ => return Err(MatchingError::InventoryUnavailable),
+                    };
+                    if unit.status == BloodStatus::Available && unit.component == request.component
+                    {
                         candidates.push_back(unit);
                     }
                 }
             }
         }
 
-        let selected = select_units(env, &candidates, request.blood_type, request.quantity_ml, now);
+        // `select_units` already filters, orders (exact before compatible, FIFO)
+        // and scores the candidates, returning ready-to-use `MatchedUnit`s.
+        let matched = select_units_for_component(
+            env,
+            candidates,
+            request.blood_type,
+            request.component,
+            request.urgency,
+            request.quantity_ml,
+            None,
+            now,
+        );
 
-        let mut matched: Vec<MatchedUnit> = Vec::new(env);
         let mut total_ml: u32 = 0;
-        for i in 0..selected.len() {
-            let unit = selected.get(i).unwrap();
-            total_ml = total_ml.saturating_add(unit.quantity_ml);
-            matched.push_back(MatchedUnit {
-                blood_unit_id: unit.id,
-                blood_type: unit.blood_type,
-                quantity_ml: unit.quantity_ml,
-                score: score_unit(&unit, request.blood_type, now),
-            });
+        for i in 0..matched.len() {
+            total_ml = total_ml.saturating_add(matched.get(i).unwrap().quantity_ml);
         }
+        let remaining_ml = request.quantity_ml.saturating_sub(total_ml);
 
         Ok(MatchResult {
             request_id,
             matched_units: matched,
             total_matched_ml: total_ml,
-            is_partial: total_ml < request.quantity_ml,
+            remaining_ml,
+            partial_fulfillment: total_ml > 0 && remaining_ml > 0,
         })
+    }
+
+    // ── Views ────────────────────────────────────────────────────────────────
+
+    /// Donor blood types compatible with `recipient`, exact match first.
+    pub fn get_compatible_types(env: Env, recipient: BloodType) -> Vec<BloodType> {
+        compatible_donor_types(&env, recipient)
+    }
+
+    /// Check whether `donor` can donate to `recipient`.
+    pub fn check_compatibility(_env: Env, donor: BloodType, recipient: BloodType) -> bool {
+        is_compatible(donor, recipient)
+    }
+
+    pub fn get_admin(env: Env) -> Result<Address, MatchingError> {
+        Self::require_initialized(&env)?;
+        Ok(env.storage().instance().get(&DataKey::Admin).unwrap())
+    }
+
+    pub fn is_initialized(env: Env) -> bool {
+        env.storage().instance().has(&DataKey::Initialized)
     }
 
     fn require_initialized(env: &Env) -> Result<(), MatchingError> {
@@ -385,4 +462,10 @@ fn urgency_rank(urgency: Urgency) -> u32 {
         Urgency::Routine => 2,
         Urgency::Scheduled => 3,
     }
+}
+
+/// A request is overdue once the ledger time passes its `required_by_timestamp`
+/// (mirrors the requests contract's `expire_request` condition).
+fn is_overdue(request: &BloodRequest, now: u64) -> bool {
+    now > request.required_by_timestamp
 }

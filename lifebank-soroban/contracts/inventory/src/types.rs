@@ -1,6 +1,17 @@
 use crate::error::ContractError;
 use soroban_sdk::{contractevent, contracttype, Address, Map, String, Symbol, Vec};
 
+/// Blood component type with clinically correct shelf lives.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq, Copy)]
+pub enum BloodComponent {
+    WholeBlood,
+    RedCells,
+    Platelets,
+    Plasma,
+    Cryoprecipitate,
+}
+
 /// Blood type enumeration supporting all major blood groups
 ///
 /// Each variant represents a unique combination of ABO and Rh blood typing:
@@ -27,6 +38,17 @@ pub enum BloodType {
     OPositive,
     /// Type O negative (O-) - Universal blood donor
     ONegative,
+}
+
+/// Blood product stored in an inventory unit.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BloodComponent {
+    WholeBlood,
+    RedCells,
+    Plasma,
+    Platelets,
+    Cryoprecipitate,
 }
 
 /// Blood unit status representing its current state in the supply chain
@@ -70,6 +92,9 @@ pub struct BloodUnit {
 
     /// Blood type (A+, A-, B+, B-, AB+, AB-, O+, O-)
     pub blood_type: BloodType,
+
+    /// Blood component (WholeBlood, RedCells, Platelets, Plasma, Cryoprecipitate)
+    pub component: BloodComponent,
 
     /// Volume in milliliters (ml)
     /// Standard unit: 450ml ± 10% for whole blood
@@ -179,6 +204,10 @@ pub const ALLOWED_BLOOD_STATUS_TRANSITIONS: &[(BloodStatus, BloodStatus)] = {
         (InTransit, Delivered),
         (InTransit, Expired),
         (InTransit, Compromised),
+        // Aborted run, unit still within spec: returned to allocation or stock.
+        // Reason is required and rider-initiated returns are rejected in lib.rs.
+        (InTransit, Reserved),
+        (InTransit, Available),
         (Expired, Disposed),
         (Compromised, Disposed),
     ]
@@ -189,8 +218,8 @@ pub const ALLOWED_BLOOD_STATUS_TRANSITIONS: &[(BloodStatus, BloodStatus)] = {
 /// The blood unit follows a strict forward-only lifecycle through the supply chain:
 ///
 ///   Available ──► Reserved ──► InTransit ──► Delivered (terminal)
-///       │             │             │
-///       ▼             ▼             ▼
+///       │             │             │  ▲
+///       ▼             ▼             ▼  │ (aborted run: back to Reserved/Available)
 ///    Expired       Expired       Expired ──► Disposed (terminal)
 ///
 ///   Compromised ──► Disposed (terminal)
@@ -200,8 +229,9 @@ pub const ALLOWED_BLOOD_STATUS_TRANSITIONS: &[(BloodStatus, BloodStatus)] = {
 /// may move to `Compromised` when temperature or chain-of-custody rules fail.
 ///
 /// All other transitions are invalid and will be rejected. Backwards transitions
-/// (e.g., Delivered → Available, InTransit → Reserved) are explicitly forbidden
-/// to preserve the integrity of the on-chain audit trail.
+/// (e.g., Delivered → Available) are explicitly forbidden to preserve the integrity
+/// of the on-chain audit trail. The only backward moves are the InTransit return
+/// paths above.
 ///
 /// This is a pure function with no storage access, making it unit-testable in isolation.
 pub fn is_valid_transition(from: &BloodStatus, to: &BloodStatus) -> bool {
@@ -329,6 +359,9 @@ pub enum DataKey {
     /// Reservation counter
     ReservationCounter,
 
+    /// Durable recovery reference, independent of the reservation's shorter TTL.
+    UnitReservation(u64),
+
     /// Rider assigned by the owning bank to move a unit (blood_unit_id -> Address)
     UnitRider(u64),
 
@@ -349,6 +382,17 @@ pub enum DataKey {
     /// `release_reservation_by_contract`. Only this address is permitted;
     /// any other address is rejected regardless of `require_auth`.
     RequestsContractId,
+
+    /// Address of the trusted coordinator contract. It may pass its own
+    /// address as `authorized_by` to `update_status` / `mark_delivered` to
+    /// drive the workflow transitions (reserve, ship, deliver, release)
+    /// without an inventory-admin or blood-bank signature.
+    CoordinatorContractId,
+
+    AvailableBloodTypeIndexMeta(BloodType),
+    AvailableBloodTypeIndexPage(BloodType, u32),
+    AvailableBloodTypeIndexSlot(u64),
+    TemperatureContractId,
 }
 
 /// Reservation record for blood units locked for a specific requester
@@ -361,6 +405,15 @@ pub struct Reservation {
     pub created_timestamp: u64,
     pub expiration_timestamp: u64,
     pub request_id: u64,
+}
+
+/// Minimum data needed to recover a reserved unit after its reservation archives.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct UnitReservation {
+    pub reservation_id: u64,
+    pub expiration_timestamp: u64,
+    pub requester: Address,
 }
 
 #[contractevent(topics = ["blood_registered"])]
@@ -581,10 +634,10 @@ mod tests {
         assert!(!is_valid_transition(&Expired, &InTransit));
         // 8. Expired -> Delivered (backwards from terminal)
         assert!(!is_valid_transition(&Expired, &Delivered));
-        // 9. InTransit -> Available (skip backwards)
-        assert!(!is_valid_transition(&InTransit, &Available));
-        // 10. InTransit -> Reserved (backwards)
-        assert!(!is_valid_transition(&InTransit, &Reserved));
+        // 9. InTransit -> Available is a permitted aborted-run return (see allowlist)
+        assert!(is_valid_transition(&InTransit, &Available));
+        // 10. InTransit -> Reserved is a permitted aborted-run return (see allowlist)
+        assert!(is_valid_transition(&InTransit, &Reserved));
         // 11. Available -> Delivered (skip forward)
         assert!(!is_valid_transition(&Available, &Delivered));
         // 12. Available -> InTransit (skip forward)
@@ -632,6 +685,7 @@ mod tests {
         let unit = BloodUnit {
             id: 1,
             blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
             quantity_ml: 450,
             bank_id: bank,
             donor_id: None,
@@ -653,6 +707,7 @@ mod tests {
         let unit = BloodUnit {
             id: 1,
             blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
             quantity_ml: 50, // Too low
             bank_id: bank,
             donor_id: None,
@@ -677,6 +732,7 @@ mod tests {
         let unit = BloodUnit {
             id: 1,
             blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
             quantity_ml: 700, // Too high
             bank_id: bank,
             donor_id: None,
@@ -701,6 +757,7 @@ mod tests {
         let unit = BloodUnit {
             id: 1,
             blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
             quantity_ml: 450,
             bank_id: bank,
             donor_id: None,
@@ -725,6 +782,7 @@ mod tests {
         let unit = BloodUnit {
             id: 1,
             blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
             quantity_ml: 450,
             bank_id: bank,
             donor_id: None,
@@ -750,6 +808,7 @@ mod tests {
         let unit = BloodUnit {
             id: 1,
             blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
             quantity_ml: 450,
             bank_id: bank,
             donor_id: None,
@@ -779,6 +838,7 @@ mod tests {
         let unit = BloodUnit {
             id: 1,
             blood_type: BloodType::APositive,
+            component: BloodComponent::WholeBlood,
             quantity_ml: 450,
             bank_id: bank,
             donor_id: None,

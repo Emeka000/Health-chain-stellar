@@ -116,6 +116,7 @@ impl VerificationTrait for VerificationImpl {
         env.storage()
             .persistent()
             .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        IdentityContract::sync_top_rated(&env, &organization);
 
         // Store verification metadata
         let metadata = VerificationMetadata {
@@ -132,6 +133,12 @@ impl VerificationTrait for VerificationImpl {
         env.storage()
             .persistent()
             .extend_ttl(&metadata_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        IdentityContract::grant_role_internal(
+            &env,
+            org_id.clone(),
+            IdentityContract::org_role(&organization.org_type),
+        );
 
         // Record verification event
         Self::record_verification_event(
@@ -182,6 +189,7 @@ impl VerificationTrait for VerificationImpl {
         env.storage()
             .persistent()
             .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        IdentityContract::sync_top_rated(&env, &organization);
 
         // Update verification metadata
         let metadata = VerificationMetadata {
@@ -198,6 +206,12 @@ impl VerificationTrait for VerificationImpl {
         env.storage()
             .persistent()
             .extend_ttl(&metadata_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        IdentityContract::revoke_role_internal(
+            &env,
+            &org_id,
+            &IdentityContract::org_role(&organization.org_type),
+        );
 
         // Record revocation event
         Self::record_verification_event(
@@ -308,6 +322,7 @@ impl VerificationTrait for VerificationImpl {
             env.storage()
                 .persistent()
                 .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            IdentityContract::sync_top_rated(&env, &organization);
 
             let metadata = VerificationMetadata {
                 org_id: org_id.clone(),
@@ -323,6 +338,12 @@ impl VerificationTrait for VerificationImpl {
             env.storage()
                 .persistent()
                 .extend_ttl(&metadata_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+            IdentityContract::grant_role_internal(
+                &env,
+                org_id.clone(),
+                IdentityContract::org_role(&organization.org_type),
+            );
 
             Self::record_verification_event(
                 &env,
@@ -381,6 +402,7 @@ impl VerificationTrait for VerificationImpl {
             env.storage()
                 .persistent()
                 .extend_ttl(&org_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            IdentityContract::sync_top_rated(&env, &organization);
 
             let metadata = VerificationMetadata {
                 org_id: org_id.clone(),
@@ -396,6 +418,12 @@ impl VerificationTrait for VerificationImpl {
             env.storage()
                 .persistent()
                 .extend_ttl(&metadata_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+            IdentityContract::revoke_role_internal(
+                &env,
+                &org_id,
+                &IdentityContract::org_role(&organization.org_type),
+            );
 
             Self::record_verification_event(
                 &env,

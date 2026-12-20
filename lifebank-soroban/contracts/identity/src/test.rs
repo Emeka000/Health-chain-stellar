@@ -646,6 +646,9 @@ fn setup_fulfilled_request(
     hospital: &Address,
     request_client: &RequestContractClient<'_>,
 ) -> u64 {
+    // The requests contract no longer authorizes its admin as a hospital
+    // implicitly (#1813), so grant the role explicitly.
+    request_client.authorize_hospital(hospital);
     let request_id = request_client.create_request(
         hospital,
         &BloodType::APositive,
@@ -1298,7 +1301,7 @@ fn test_correct_delivery_proof_keeps_history() {
     assert!(!original.temperature_ok);
 
     // Admin corrects it.
-    client.correct_delivery_proof(&admin, &request_id, &450_u32, &true);
+    client.correct_delivery_proof(&admin, &request_id, &bank, &recipient, &450_u32, &true);
 
     let corrected = client.get_delivery(&request_id).unwrap();
     assert_eq!(corrected.quantity_delivered, 450);
@@ -1343,7 +1346,14 @@ fn test_correct_delivery_proof_requires_admin() {
     client.verify_delivery(&recipient, &request_id, &bank, &recipient, &500_u32, &true);
 
     let stranger = Address::generate(&env);
-    let result = client.try_correct_delivery_proof(&stranger, &request_id, &450_u32, &false);
+    let result = client.try_correct_delivery_proof(
+        &stranger,
+        &request_id,
+        &bank,
+        &recipient,
+        &450_u32,
+        &false,
+    );
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
 }
 
@@ -2260,6 +2270,17 @@ fn test_upgrade_by_non_admin_rejected() {
 }
 
 #[test]
+fn test_upgrade_by_secondary_admin_rejected() {
+    let (env, client, admin) = setup_identity();
+    let secondary_admin = Address::generate(&env);
+    client.grant_role_with_expiry(&admin, &secondary_admin, &Role::Admin, &None);
+    let new_wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+
+    let result = client.try_upgrade(&secondary_admin, &new_wasm_hash);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+}
+
+#[test]
 fn test_upgrade_before_initialize_rejected() {
     let env = Env::default();
     env.mock_all_auths();
@@ -2300,6 +2321,35 @@ fn test_propose_admin_by_non_admin_rejected() {
     let result = client.try_propose_admin(&attacker, &new_admin);
     assert_eq!(result, Err(Ok(Error::Unauthorized)));
     assert_eq!(client.get_pending_admin(), None);
+}
+
+#[test]
+fn test_propose_admin_by_secondary_admin_rejected() {
+    let (env, client, admin) = setup_identity();
+    let secondary_admin = Address::generate(&env);
+    let new_admin = Address::generate(&env);
+    client.grant_role_with_expiry(&admin, &secondary_admin, &Role::Admin, &None);
+
+    let result = client.try_propose_admin(&secondary_admin, &new_admin);
+    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+    assert_eq!(client.get_pending_admin(), None);
+}
+
+#[test]
+fn test_secondary_admin_cannot_pause_or_unpause() {
+    let (env, client, admin) = setup_identity();
+    let secondary_admin = Address::generate(&env);
+    client.grant_role_with_expiry(&admin, &secondary_admin, &Role::Admin, &None);
+
+    assert_eq!(client.try_pause(&secondary_admin), Err(Ok(Error::Unauthorized)));
+    assert!(!client.is_paused());
+
+    client.pause(&admin);
+    assert_eq!(
+        client.try_unpause(&secondary_admin),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert!(client.is_paused());
 }
 
 #[test]
@@ -2353,4 +2403,321 @@ fn test_accept_admin_emits_event() {
     let event_topic: Symbol =
         TryFromVal::try_from_val(&env, &topics.get(topics.len() - 1).unwrap()).unwrap();
     assert_eq!(event_topic, Symbol::new(&env, "admin_transferred"));
+}
+
+// ── Instance storage TTL ──────────────────────────────────────────────────────
+
+/// Advance the ledger well past the default instance TTL (4096 ledgers in the
+/// test environment) and past the bump threshold, so a contract that never
+/// extends its instance entry would find it archived on the next call.
+fn advance_past_default_instance_ttl(env: &Env) {
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 600_000;
+        li.timestamp += 600_000 * 5;
+    });
+}
+
+#[test]
+fn test_identity_instance_ttl_extended_across_long_ledger_gaps() {
+    let (env, client, admin) = setup_identity();
+
+    advance_past_default_instance_ttl(&env);
+    assert!(client.is_initialized());
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.get_org_counter(), 0);
+
+    advance_past_default_instance_ttl(&env);
+    assert!(!client.is_paused());
+    assert_eq!(client.get_admin(), admin);
+
+    advance_past_default_instance_ttl(&env);
+    assert_eq!(client.get_org_counter(), 0);
+    assert_eq!(client.get_pending_admin(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded top-rated board (#1986)
+// ---------------------------------------------------------------------------
+
+mod top_rated_board {
+    use super::*;
+
+    /// "TR" followed by `i` in decimal, for unique names and licenses.
+    fn label(env: &Env, i: u32) -> String {
+        let mut buf = [0u8; 12];
+        buf[0] = b'T';
+        buf[1] = b'R';
+        let mut digits = [0u8; 10];
+        let mut n = i;
+        let mut len = 0;
+        loop {
+            digits[len] = b'0' + (n % 10) as u8;
+            len += 1;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        for k in 0..len {
+            buf[2 + k] = digits[len - 1 - k];
+        }
+        String::from_bytes(env, &buf[..2 + len])
+    }
+
+    struct Harness<'a> {
+        env: Env,
+        client: IdentityContractClient<'a>,
+        admin: Address,
+        requests: RequestContractClient<'a>,
+    }
+
+    fn setup<'a>() -> Harness<'a> {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(IdentityContract, ());
+        let client = IdentityContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin);
+
+        let requests_id = env.register(RequestContract, ());
+        let requests = RequestContractClient::new(&env, &requests_id);
+        requests.initialize(&admin, &requests_id);
+        requests.authorize_hospital(&admin);
+        client.set_requests_contract(&admin, &requests_id);
+
+        Harness {
+            env,
+            client,
+            admin,
+            requests,
+        }
+    }
+
+    fn register(h: &Harness<'_>, i: u32, verify: bool) -> Address {
+        let org = Address::generate(&h.env);
+        h.client.register_organization(
+            &org,
+            &OrgType::BloodBank,
+            &label(&h.env, i),
+            &label(&h.env, i),
+            &BytesN::from_array(&h.env, &[0u8; 32]),
+            &vec![&h.env],
+        );
+        if verify {
+            h.client.verify_organization(&h.admin, &org);
+        }
+        org
+    }
+
+    /// Rate `org` once with `rating`, via a request it fulfilled for the
+    /// admin (who is both the requests admin and the hospital here).
+    fn rate(h: &Harness<'_>, org: &Address, rating: u32) {
+        let request_id = h.requests.create_request(
+            &h.admin,
+            &BloodType::APositive,
+            &BloodComponent::WholeBlood,
+            &450u32,
+            &Urgency::Urgent,
+            &1_600u64,
+        );
+        let reason = String::from_str(&h.env, "ok");
+        h.requests
+            .update_request_status(&h.admin, &request_id, &RequestStatus::Approved, &reason);
+        h.requests.set_fulfilling_org(&h.admin, &request_id, org);
+        h.requests
+            .update_request_status(&h.admin, &request_id, &RequestStatus::Fulfilled, &reason);
+        h.client
+            .rate_organization(&h.admin, org, &rating, &request_id);
+    }
+
+    fn ids(top: &Vec<Organization>) -> Vec<Address> {
+        let mut out = Vec::new(top.env());
+        for org in top.iter() {
+            out.push_back(org.id);
+        }
+        out
+    }
+
+    /// Ledger entries read by the last top-level invocation.
+    fn reads_of_last_call(env: &Env) -> u32 {
+        let res = env.cost_estimate().resources();
+        res.disk_read_entries + res.memory_read_entries
+    }
+
+    #[test]
+    fn query_reads_a_bounded_number_of_entries_regardless_of_registry_size() {
+        let mut reads = [0u32; 2];
+        for (slot, org_count) in [10u32, 120].into_iter().enumerate() {
+            let h = setup();
+            for i in 0..org_count {
+                register(&h, i, true);
+            }
+            let top = h
+                .client
+                .get_top_rated_organizations(&OrgType::BloodBank, &5);
+            assert_eq!(top.len(), 5);
+            reads[slot] = reads_of_last_call(&h.env);
+        }
+        assert!(reads[0] > 0, "read metering is not enabled");
+        assert_eq!(
+            reads[0], reads[1],
+            "reads grew with the number of organizations"
+        );
+        // Instance + board + one entry per returned organization (plus the
+        // contract code/instance entries the host itself loads).
+        assert!(reads[1] <= 5 + 4, "read {} entries", reads[1]);
+    }
+
+    #[test]
+    fn query_returns_highest_rated_first() {
+        let h = setup();
+        let low = register(&h, 1, true);
+        let high = register(&h, 2, true);
+        let mid = register(&h, 3, true);
+        rate(&h, &low, 2);
+        rate(&h, &high, 5);
+        rate(&h, &mid, 4);
+
+        let top = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &3);
+        assert_eq!(ids(&top), vec![&h.env, high.clone(), mid.clone(), low]);
+
+        let top2 = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &2);
+        assert_eq!(ids(&top2), vec![&h.env, high, mid]);
+    }
+
+    #[test]
+    fn rating_change_moves_an_org_on_the_board() {
+        let h = setup();
+        let a = register(&h, 1, true);
+        let b = register(&h, 2, true);
+        rate(&h, &a, 5);
+        rate(&h, &b, 4);
+        // a: (5 + 1) / 2 = 3, now below b.
+        rate(&h, &a, 1);
+
+        let top = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &2);
+        assert_eq!(ids(&top), vec![&h.env, b, a]);
+    }
+
+    #[test]
+    fn unverified_orgs_are_not_listed() {
+        let h = setup();
+        let verified = register(&h, 1, true);
+        let pending = register(&h, 2, false);
+        let revoked = register(&h, 3, true);
+        rate(&h, &verified, 3);
+        rate(&h, &pending, 5);
+        rate(&h, &revoked, 5);
+        h.client.unverify_organization(
+            &h.admin,
+            &revoked,
+            &String::from_str(&h.env, "license lapsed"),
+        );
+
+        let top = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &10);
+        assert_eq!(ids(&top), vec![&h.env, verified.clone()]);
+
+        // Verifying later places the org by its existing rating.
+        h.client.verify_organization(&h.admin, &pending);
+        let top = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &10);
+        assert_eq!(ids(&top), vec![&h.env, pending, verified]);
+    }
+
+    #[test]
+    fn board_is_capped_and_keeps_the_best() {
+        let h = setup();
+        let first = register(&h, 0, true);
+        for i in 1..=TOP_RATED_CAP {
+            register(&h, i, true);
+        }
+        // 51 verified orgs, all rated 0: the board holds 50.
+        let top = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &100);
+        assert_eq!(top.len(), TOP_RATED_CAP);
+
+        // A late, highly rated org still reaches the top.
+        let late = register(&h, 999, true);
+        rate(&h, &late, 5);
+        let top = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &1);
+        assert_eq!(ids(&top), vec![&h.env, late]);
+        let top = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &2);
+        assert_eq!(top.get(1).unwrap().id, first);
+    }
+
+    #[test]
+    fn rebuild_populates_board_from_stored_orgs() {
+        let h = setup();
+        let a = register(&h, 1, true);
+        let b = register(&h, 2, true);
+        rate(&h, &a, 3);
+        rate(&h, &b, 5);
+
+        // Simulate state written before the board existed.
+        h.env.as_contract(&h.client.address, || {
+            h.env
+                .storage()
+                .persistent()
+                .remove(&DataKey::TopRated(OrgType::BloodBank));
+        });
+        assert_eq!(
+            h.client
+                .get_top_rated_organizations(&OrgType::BloodBank, &5)
+                .len(),
+            0
+        );
+
+        assert_eq!(
+            h.client
+                .rebuild_top_rated(&h.admin, &OrgType::BloodBank, &0),
+            None
+        );
+        let top = h
+            .client
+            .get_top_rated_organizations(&OrgType::BloodBank, &5);
+        assert_eq!(ids(&top), vec![&h.env, b, a]);
+    }
+
+    #[test]
+    fn rebuild_is_paginated() {
+        let h = setup();
+        for i in 0..(TOP_RATED_REBUILD_SCAN + 5) {
+            register(&h, i, true);
+        }
+        assert_eq!(
+            h.client
+                .rebuild_top_rated(&h.admin, &OrgType::BloodBank, &0),
+            Some(TOP_RATED_REBUILD_SCAN)
+        );
+        assert_eq!(
+            h.client
+                .rebuild_top_rated(&h.admin, &OrgType::BloodBank, &TOP_RATED_REBUILD_SCAN),
+            None
+        );
+    }
+
+    #[test]
+    fn rebuild_is_admin_only() {
+        let h = setup();
+        let stranger = Address::generate(&h.env);
+        assert_eq!(
+            h.client
+                .try_rebuild_top_rated(&stranger, &OrgType::BloodBank, &0),
+            Err(Ok(Error::Unauthorized))
+        );
+    }
 }

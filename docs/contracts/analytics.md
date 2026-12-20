@@ -1,70 +1,67 @@
 # Analytics Contract
 
 **Location:** `lifebank-soroban/contracts/analytics/src/lib.rs`  
-**Purpose:** Aggregates protocol-wide metrics into rolling time-window snapshots (daily, weekly, monthly). Domain contracts call this contract to record donation, request, delivery, and payment events; external callers query the snapshots for dashboards and reporting.
+**Purpose:** Aggregates protocol-wide metrics into rolling time-window snapshots (daily, weekly, monthly). Domain contracts call `record_*` functions to log donations, requests, deliveries, and payments. External callers query snapshots for dashboards and reporting.
 
 ---
 
 ## Public Interface
 
-### Initialization & Configuration
+### Initialization & Admin
 
 | Function | Parameters | Returns | Auth |
 |---|---|---|---|
-| `initialize` | `admin, inventory_contract, requests_contract, payments_contract, reputation_contract` | `Result<(), AnalyticsError>` | `admin` |
-| `is_initialized` | None | `bool` | Public |
-| `get_config` | None | `Result<AnalyticsConfig, AnalyticsError>` | Public |
-| `set_reporting_period` | `period_type: PeriodType` | `Result<(), AnalyticsError>` | `admin` |
-| `version` | None | `u32` | Public |
+| `initialize` | `env, admin: Address, inventory_contract: Address, requests_contract: Address, payments_contract: Address, reputation_contract: Address` | `Result<(), AnalyticsError>` | Signed by `admin` |
+| `version` | `env` | `u32` | Public |
+| `is_initialized` | `env` | `bool` | Public |
+| `get_admin` | `env` | `Result<Address, AnalyticsError>` | Public (returns `NotInitialized` if not initialized) |
+| `propose_admin` | `env, new_admin: Address` | `Result<(), AnalyticsError>` | Signed by current Admin |
+| `accept_admin` | `env` | `Result<(), AnalyticsError>` | Signed by proposed admin |
+| `get_pending_admin` | `env` | `Option<Address>` | Public |
+| `upgrade` | `env, admin: Address, new_wasm_hash: BytesN<32>` | `Result<(), AnalyticsError>` | Signed by Admin |
 
-### Metrics Recording (called by domain contracts)
+### Metrics Recording
+
+Called by domain contracts to record events. All `record_*` functions require the caller to be the admin (via `require_admin`). Authorization check: stored domain contract addresses are **not** consulted; only the admin is authorized.
 
 | Function | Parameters | Returns | Auth |
 |---|---|---|---|
-| `record_donation` | None | `Result<(), AnalyticsError>` | Authorized caller |
-| `record_request` | None | `Result<(), AnalyticsError>` | Authorized caller |
-| `record_delivery` | None | `Result<(), AnalyticsError>` | Authorized caller |
-| `record_payment_released` | `amount: i128` | `Result<(), AnalyticsError>` | Authorized caller |
+| `record_donation` | `env` | `Result<(), AnalyticsError>` | Signed by Admin |
+| `record_request` | `env` | `Result<(), AnalyticsError>` | Signed by Admin |
+| `record_delivery` | `env` | `Result<(), AnalyticsError>` | Signed by Admin |
+| `record_payment_released` | `env, amount: i128` | `Result<(), AnalyticsError>` | Signed by Admin. Amount must be > 0. Scaled to smallest currency unit. |
+
+### Configuration
+
+| Function | Parameters | Returns | Auth |
+|---|---|---|---|
+| `set_reporting_period` | `env, period_type: PeriodType` | `Result<(), AnalyticsError>` | Public (no signature required). Reconfigures metric bucketing granularity. |
+| `get_config` | `env` | `Result<AnalyticsConfig, AnalyticsError>` | Public |
 
 ### Query
 
 | Function | Parameters | Returns | Auth |
 |---|---|---|---|
-| `get_current_snapshot` | None | `Result<MetricsSnapshot, AnalyticsError>` | Public |
-| `get_snapshot` | `period_type: PeriodType, period_index: u64` | `Result<MetricsSnapshot, AnalyticsError>` | Public |
-| `get_lifetime_totals` | None | `Result<MetricsSnapshot, AnalyticsError>` | Public |
-
-### Admin Transfer
-
-| Function | Parameters | Returns | Auth |
-|---|---|---|---|
-| `propose_admin` | `new_admin: Address` | `Result<(), AnalyticsError>` | `admin` |
-| `accept_admin` | None | `Result<(), AnalyticsError>` | Nominated address |
-| `get_pending_admin` | None | `Option<Address>` | Public |
-
-### Upgrade
-
-| Function | Parameters | Returns | Auth |
-|---|---|---|---|
-| `upgrade` | `admin: Address, new_wasm_hash: BytesN<32>` | `Result<(), AnalyticsError>` | `admin` |
+| `get_current_snapshot` | `env` | `Result<MetricsSnapshot, AnalyticsError>` | Public (returns metrics for current period bucket) |
+| `get_snapshot` | `env, period_type: PeriodType, period_index: u64` | `Result<MetricsSnapshot, AnalyticsError>` | Public (returns metrics for specific period bucket) |
+| `get_lifetime_totals` | `env` | `Result<MetricsSnapshot, AnalyticsError>` | Public (returns aggregate counts since contract inception) |
 
 ---
 
 ## Storage Layout
 
-| Key | Storage Tier | TTL | Description |
-|---|---|---|---|
-| `DataKey::Config` | Instance | Instance lifetime | `AnalyticsConfig` (admin + contract addresses) |
-| `DataKey::Snapshot(period_type, period_index)` | Persistent | Min ~17 days, max ~365 days | `MetricsSnapshot` for the given period |
-| `DataKey::TotalDonations` | Persistent | Min ~17 days, max ~365 days | Lifetime donation count |
-| `DataKey::TotalRequests` | Persistent | Min ~17 days, max ~365 days | Lifetime request count |
-| `DataKey::TotalDeliveries` | Persistent | Min ~17 days, max ~365 days | Lifetime delivery count |
-| `DataKey::TotalPaymentsReleased` | Persistent | Min ~17 days, max ~365 days | Lifetime payment count |
-| `DataKey::TotalVolume` | Persistent | Min ~17 days, max ~365 days | Lifetime volume sum (i128) |
-| `DataKey::LastUpdated` | Persistent | Min ~17 days, max ~365 days | Timestamp of last metric write |
-| `DataKey::PendingAdmin` | Instance | Instance lifetime | Nominated admin address (if transfer in progress) |
+| Key | Storage Tier | Description |
+|---|---|---|
+| `DataKey::Config` | Instance | `AnalyticsConfig` (admin + contract addresses + reporting period) |
+| `DataKey::Snapshot(PeriodType, u64)` | Persistent | `MetricsSnapshot` for given period type and index |
+| `DataKey::TotalDonations` | Instance | Lifetime donation count |
+| `DataKey::TotalRequests` | Instance | Lifetime request count |
+| `DataKey::TotalDeliveries` | Instance | Lifetime delivery count |
+| `DataKey::TotalPaymentsReleased` | Instance | Lifetime payment count |
+| `DataKey::TotalVolume` | Instance | Lifetime volume sum (smallest currency unit) |
+| `DataKey::LastUpdated` | Persistent | Timestamp of most recent metric write |
 
-### TTL Constants (in ledgers, at ~5 s/ledger)
+### TTL Constants (in ledgers at ~5 s/ledger)
 
 | Constant | Ledgers | Wall-clock |
 |---|---|---|
@@ -82,7 +79,18 @@
 pub enum PeriodType { Daily, Weekly, Monthly }
 ```
 
-`Monthly` uses a fixed 30-day rolling window, not a calendar month.
+- `Daily`: 24-hour rolling window (86 400 seconds)
+- `Weekly`: 7-day rolling window (604 800 seconds)
+- `Monthly`: Fixed 30-day rolling window (2 592 000 seconds). **Not** a calendar month; drifts by ~5 days/year and does not align with month boundaries.
+
+### `ReportingPeriod`
+```rust
+pub struct ReportingPeriod {
+    pub period_type: PeriodType,
+    pub duration_secs: u64,        // E.g., 86400 for daily
+    pub configured_at: u64,        // Ledger timestamp when set
+}
+```
 
 ### `MetricsSnapshot`
 ```rust
@@ -92,8 +100,21 @@ pub struct MetricsSnapshot {
     pub total_requests: u64,
     pub total_deliveries: u64,
     pub total_payments_released: u64,
-    pub total_volume: i128,  // Note: i128 for volume, can be negative if corrupted
-    pub last_updated: u64,  // Unix timestamp
+    pub total_volume: i128,        // Sum of payment amounts (smallest unit)
+    pub last_updated: u64,         // Unix timestamp
+}
+```
+
+### `AnalyticsConfig`
+```rust
+pub struct AnalyticsConfig {
+    pub admin: Address,
+    pub inventory_contract: Address,
+    pub requests_contract: Address,
+    pub payments_contract: Address,
+    pub reputation_contract: Address,
+    pub reporting_period: ReportingPeriod,
+    pub initialized_at: u64,       // Ledger timestamp when initialized
 }
 ```
 
@@ -121,6 +142,18 @@ pub struct ReportingPeriod {
 
 ---
 
+## Period Index Calculation
+
+Period index is calculated as:
+
+```
+period_index = floor(current_ledger_timestamp / reporting_period.duration_secs)
+```
+
+When `set_reporting_period` is called with a new granularity (e.g., from Daily to Weekly), the system does not retroactively bucket old data. Snapshots keyed by different `PeriodType` values never collide.
+
+---
+
 ## Events
 
 | Topics | Data Format | When |
@@ -129,11 +162,11 @@ pub struct ReportingPeriod {
 | `["anlytcs", "donation"]` | `total_donations: u64` | Donation recorded |
 | `["anlytcs", "request"]` | `total_requests: u64` | Request recorded |
 | `["anlytcs", "delivery"]` | `total_deliveries: u64` | Delivery recorded |
-| `["anlytcs", "payment"]` | `amount, total_payments_released, total_volume` | Payment recorded |
-| `["anlytcs", "period"]` | `period_type, duration_secs` | Reporting period changed |
+| `["anlytcs", "payment"]` | `[amount: i128, total_payments_released: u64, total_volume: i128]` | Payment released |
+| `["anlytcs", "period"]` | `[period_type: PeriodType, duration_secs: u64]` | Reporting period updated |
 | `["anlytcs", "upgraded"]` | `new_wasm_hash: BytesN<32>` | Contract upgraded |
-| `["anlytcs", "admprop"]` | `new_admin: Address` | Admin proposed |
-| `["anlytcs", "admacc"]` | `new_admin: Address` | Admin transfer completed |
+| `["admin", "proposed"]` | `[current_admin: Address, new_admin: Address]` | Admin transfer proposed |
+| `["admin", "changed"]` | `[old_admin: Address, new_admin: Address]` | Admin transfer accepted |
 
 ---
 
@@ -141,46 +174,26 @@ pub struct ReportingPeriod {
 
 | Name | Meaning |
 |---|---|
-| `NotInitialized` | `initialize` has not been called |
+| `NotInitialized` | `initialize` not called or instance storage expired |
 | `AlreadyInitialized` | `initialize` called more than once |
-| `Unauthorized` | Caller is not admin or an authorized domain contract |
-| `InvalidAmount` | Amount is zero or negative |
-| `PeriodNotFound` | Requested snapshot period has no data |
-| `NoPendingAdmin` | No pending admin nomination exists |
+| `Unauthorized` | Caller is not admin |
+| `InvalidAmount` | Payment amount is not > 0 |
 
 ---
 
-## Access Control
+## Authorization Model
 
-### Metric-recording functions accept calls from:
-- `cfg.admin`
-- `cfg.inventory_contract`
-- `cfg.requests_contract`
-- `cfg.payments_contract`
-- `cfg.reputation_contract`
+The `record_*` functions check `require_admin`, which verifies:
+1. Caller has signed the invocation
+2. Caller matches the stored admin address
 
-All other callers receive `AnalyticsError::Unauthorized`.
-
-### Admin-only functions:
-- `set_reporting_period`
-- `propose_admin`
-- `upgrade`
-
-### Public (no auth required):
-- `get_config`
-- `get_current_snapshot`
-- `get_snapshot`
-- `get_lifetime_totals`
-- `get_pending_admin`
-- `is_initialized`
-- `version`
+The stored `inventory_contract`, `requests_contract`, `payments_contract`, and `reputation_contract` addresses are **not** used for authorization; they are stored only for reference. Domain contracts must explicitly call the analytics contract to record metrics; they cannot authorize themselves indirectly.
 
 ---
 
-## Notes
+## Lifetime vs. Period Totals
 
-- **Instance Storage TTL**: The `Config` entry lives in instance storage. Every read path extends its TTL to prevent the entire contract from becoming inaccessible after a long idle period (see #1487).
-- **Lifetime Totals**: Stored separately in persistent storage and updated on every metric write for O(1) queries.
-- **Period Snapshots**: Each `PeriodType` has its own independent bucket; switching `PeriodType` starts a new snapshot for the same wall-clock period.
-- **Volume Units**: Volumes are stored as `i128` to handle both payments and reversals (though reversals are not currently used).
+- **Period snapshots** (`get_snapshot`, `get_current_snapshot`) reflect metrics for a specific period bucket (hour, day, week, etc.).
+- **Lifetime totals** (`get_lifetime_totals`) reflect cumulative metrics since contract initialization, regardless of the current reporting period setting.
 
+Lifetime counters are initialized to zero on `initialize` and never reset.
