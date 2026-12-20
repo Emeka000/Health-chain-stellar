@@ -195,39 +195,74 @@ stellar contract invoke --id $COORDINATOR_ID --source $IDENTITY --network $NETWO
 
 ### 5. Post-initialization wiring
 
-After initialization, wire cross-contract references that were not set during `initialize`:
+After initialization, wire the cross-contract references and trust relationships that were not set during `initialize`. Every call below is admin-gated: run it with the same `--source` identity that initialized the target contract.
+
+#### Wiring calls
+
+| Contract | Function | Arguments | Why it is needed |
+|---|---|---|---|
+| `temperature` | `set_coordinator` | `--admin $ADMIN_ADDRESS --coordinator $COORDINATOR_ID` | Lets the temperature contract escalate excursions to the coordinator. |
+| `temperature` | `set_inventory_contract` | `--admin $ADMIN_ADDRESS --inventory_contract $INVENTORY_ID` | Lets the temperature contract look up the blood unit being monitored. |
+| `payments` | `set_coordinator` | `--admin $ADMIN_ADDRESS --coordinator $COORDINATOR_ID` | Registers the coordinator as the settlement coordinator. Do **not** make the coordinator the payments admin: the admin keeps `resolve_dispute`, the token allowlist, dispute timeouts, vesting, pause and upgrade, while the coordinator may only release/refund escrows, record disputes and settle `Locked` payments. |
+| `payments` | `set_requests_contract` | `--admin $ADMIN_ADDRESS --requests_contract $REQUESTS_ID` | Lets payments validate the request behind an escrow. |
+| `coordinator` | `set_temperature_contract` | `--admin $ADMIN_ADDRESS --temperature_contract $TEMPERATURE_ID` | Lets the coordinator refuse delivery/settlement of compromised units. |
+| `inventory` | `set_requests_contract` | `--admin $ADMIN_ADDRESS --requests_contract_id $REQUESTS_ID` | Trusts the requests contract to release inventory reservations on cancellation. |
+| `inventory` | `set_temperature_contract` | `--admin $ADMIN_ADDRESS --temperature_contract $TEMPERATURE_ID` | Lets inventory flag units whose temperature excursion was reported. |
+| `inventory` | `set_registry_contract` | `--admin $ADMIN_ADDRESS --registry_contract $IDENTITY_ID` | Lets inventory verify the blood bank / donor identity of a unit. |
+| `requests` | `set_payments_contract` | `--payments_contract $PAYMENTS_ID` | Lets requests query payment status. **No `--admin` argument** — the function authorizes the stored admin from the invocation source. |
+| `requests` | `set_coordinator_contract` | `--admin $ADMIN_ADDRESS --coordinator_contract $COORDINATOR_ID` | **CRITICAL** (see [authority-model.md](authority-model.md)): lets requests hand off to the coordinator for delivery/settlement. |
+| `identity` | `set_requests_contract` | `--admin $ADMIN_ADDRESS --requests_contract $REQUESTS_ID` | Lets identity verify delivery/request context for identity-aware checks. |
+| `identity` | `authorize_bank` | `--admin $ADMIN_ADDRESS --bank $BANK_ADDRESS` | Explicitly authorizes each blood bank address to register units and issue requests. Repeat for every bank. |
+
+> **Argument naming:** the parameter names differ per contract and must match the contract's own signature. `inventory.set_requests_contract` takes `requests_contract_id`, while `payments.set_requests_contract`, `identity.set_requests_contract` and `requests.set_payments_contract` take `requests_contract` / `payments_contract`. The CLI rejects unknown argument names, so copy the names from the table (or from `stellar contract info interface --id <CONTRACT_ID>`) rather than guessing.
+
+#### Copy-pasteable wiring script
 
 ```bash
-# Wire temperature → coordinator for excursion escalation
-stellar contract invoke --id $TEMPERATURE_ID --source $IDENTITY --network $NETWORK \
-    -- set_coordinator --admin $ADMIN_ADDRESS --coordinator $COORDINATOR_ID
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Register the coordinator as the payments settlement coordinator. Do NOT make
-# the coordinator the payments admin: the admin keeps resolve_dispute, the token
-# allowlist, dispute timeouts, vesting, pause and upgrade, while the coordinator
-# may only release/refund escrows, record disputes and settle Locked payments.
-stellar contract invoke --id $PAYMENTS_ID --source $IDENTITY --network $NETWORK \
-    -- set_coordinator --admin $ADMIN_ADDRESS --coordinator $COORDINATOR_ID
+# Required environment:
+#   IDENTITY, NETWORK, ADMIN_ADDRESS
+#   COORDINATOR_ID, IDENTITY_ID, INVENTORY_ID, PAYMENTS_ID, REQUESTS_ID, TEMPERATURE_ID
+#   BANK_ADDRESSES  (space-separated list of blood bank addresses to authorize)
 
-# Let the coordinator refuse delivery/settlement of compromised units
-stellar contract invoke --id $COORDINATOR_ID --source $IDENTITY --network $NETWORK \
-    -- set_temperature_contract --admin $ADMIN_ADDRESS --temperature_contract $TEMPERATURE_ID
+invoke() {
+    local contract_id="$1"; shift
+    stellar contract invoke --id "$contract_id" --source "$IDENTITY" --network "$NETWORK" -- "$@"
+}
 
-# Trust the requests contract to release inventory reservations on cancellation
-stellar contract invoke --id $INVENTORY_ID --source $IDENTITY --network $NETWORK \
-    -- set_requests_contract --admin $ADMIN_ADDRESS --requests_contract_id $REQUESTS_ID
+# temperature → coordinator, inventory
+invoke "$TEMPERATURE_ID" set_coordinator --admin "$ADMIN_ADDRESS" --coordinator "$COORDINATOR_ID"
+invoke "$TEMPERATURE_ID" set_inventory_contract --admin "$ADMIN_ADDRESS" --inventory_contract "$INVENTORY_ID"
 
-# Wire payments → requests for request validation
-stellar contract invoke --id $PAYMENTS_ID --source $IDENTITY --network $NETWORK \
-    -- set_requests_contract --admin $ADMIN_ADDRESS --requests_contract $REQUESTS_ID
+# payments → coordinator (settlement only, not admin), requests
+invoke "$PAYMENTS_ID" set_coordinator --admin "$ADMIN_ADDRESS" --coordinator "$COORDINATOR_ID"
+invoke "$PAYMENTS_ID" set_requests_contract --admin "$ADMIN_ADDRESS" --requests_contract "$REQUESTS_ID"
 
-# Wire requests → payments for payment status queries
-stellar contract invoke --id $REQUESTS_ID --source $IDENTITY --network $NETWORK \
-    -- set_payments_contract --admin $ADMIN_ADDRESS --payments_contract $PAYMENTS_ID
+# coordinator → temperature
+invoke "$COORDINATOR_ID" set_temperature_contract --admin "$ADMIN_ADDRESS" --temperature_contract "$TEMPERATURE_ID"
 
-# Wire identity contract references (if identity-aware contracts need it)
-stellar contract invoke --id $IDENTITY_ID --source $IDENTITY --network $NETWORK \
-    -- set_requests_contract --admin $ADMIN_ADDRESS --requests_contract $REQUESTS_ID
+# inventory → requests, temperature, identity (registry)
+invoke "$INVENTORY_ID" set_requests_contract --admin "$ADMIN_ADDRESS" --requests_contract_id "$REQUESTS_ID"
+invoke "$INVENTORY_ID" set_temperature_contract --admin "$ADMIN_ADDRESS" --temperature_contract "$TEMPERATURE_ID"
+invoke "$INVENTORY_ID" set_registry_contract --admin "$ADMIN_ADDRESS" --registry_contract "$IDENTITY_ID"
+
+# requests → payments (no --admin argument), coordinator
+invoke "$REQUESTS_ID" set_payments_contract --payments_contract "$PAYMENTS_ID"
+invoke "$REQUESTS_ID" set_coordinator_contract --admin "$ADMIN_ADDRESS" --coordinator_contract "$COORDINATOR_ID"
+
+# identity → requests, and authorize each blood bank
+invoke "$IDENTITY_ID" set_requests_contract --admin "$ADMIN_ADDRESS" --requests_contract "$REQUESTS_ID"
+for bank in $BANK_ADDRESSES; do
+    invoke "$IDENTITY_ID" authorize_bank --admin "$ADMIN_ADDRESS" --bank "$bank"
+done
+```
+
+To confirm the exact argument names for any contract before running the script:
+
+```bash
+stellar contract info interface --id "$REQUESTS_ID" --network "$NETWORK"
 ```
 
 ### 6. Verify deployment
