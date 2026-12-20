@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 
-import { Between, LessThan, Repository } from 'typeorm';
+import { Between, LessThan, MoreThan, Repository } from 'typeorm';
 
 import { ActivityQueryDto } from './dto/activity-query.dto';
 import { UserActivityEntity } from './entities/user-activity.entity';
@@ -17,6 +17,7 @@ export interface ActivityRequestContext {
 export class UserActivityService {
   private readonly logger = new Logger(UserActivityService.name);
   private static readonly RETENTION_DAYS = 90;
+  private static readonly EXPORT_BATCH_SIZE = 1000;
 
   constructor(
     @InjectRepository(UserActivityEntity)
@@ -79,36 +80,66 @@ export class UserActivityService {
   }
 
   async exportActivities(query: ActivityQueryDto): Promise<string> {
-    const result = await this.queryActivities({
-      ...query,
-      page: 1,
-      limit: 5000,
-    });
-    const rows = result.data;
-
-    // Filter out activities with redacted user data
-    const filteredRows = rows.filter(item => {
-      // If userId is redacted (marked as [REDACTED]), exclude from export
-      if (item.userId === '[REDACTED]') {
-        return false;
-      }
-      // If IP address is redacted, still include but mark as redacted
-      return true;
-    });
+    const where: Record<string, unknown> = {};
+    if (query.userId) {
+      where.userId = query.userId;
+    }
+    if (query.activityType) {
+      where.activityType = query.activityType;
+    }
+    if (query.startDate || query.endDate) {
+      const start = query.startDate ? new Date(query.startDate) : new Date(0);
+      const end = query.endDate ? new Date(query.endDate) : new Date();
+      where.createdAt = Between(start, end);
+    }
 
     const csvHeader =
       'id,userId,activityType,description,ipAddress,userAgent,createdAt';
-    const csvRows = filteredRows.map((item) =>
-      [
-        item.id,
-        item.userId ?? '',
-        item.activityType,
-        this.escapeCsv(item.description),
-        item.ipAddress ?? '',
-        this.escapeCsv(item.userAgent ?? ''),
-        item.createdAt.toISOString(),
-      ].join(','),
-    );
+    const csvRows: string[] = [];
+
+    // Stream all matching rows in cursor-based batches so exports are never
+    // silently truncated at a fixed page size.
+    let lastId: string | null = null;
+    for (;;) {
+      const batchWhere: Record<string, unknown> = { ...where };
+      if (lastId !== null) {
+        batchWhere.id = MoreThan(lastId);
+      }
+
+      const batch = await this.activityRepository.find({
+        where: batchWhere,
+        order: { id: 'ASC' },
+        take: UserActivityService.EXPORT_BATCH_SIZE,
+      });
+
+      if (batch.length === 0) {
+        break;
+      }
+
+      for (const item of batch) {
+        // Filter out activities with redacted user data
+        if (item.userId === '[REDACTED]') {
+          continue;
+        }
+        csvRows.push(
+          [
+            this.escapeCsv(String(item.id)),
+            this.escapeCsv(item.userId ?? ''),
+            this.escapeCsv(item.activityType),
+            this.escapeCsv(item.description),
+            this.escapeCsv(item.ipAddress ?? ''),
+            this.escapeCsv(item.userAgent ?? ''),
+            this.escapeCsv(item.createdAt.toISOString()),
+          ].join(','),
+        );
+      }
+
+      lastId = batch[batch.length - 1].id;
+      if (batch.length < UserActivityService.EXPORT_BATCH_SIZE) {
+        break;
+      }
+    }
+
     return [csvHeader, ...csvRows].join('\n');
   }
 

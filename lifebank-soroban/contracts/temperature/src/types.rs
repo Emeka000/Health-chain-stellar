@@ -99,4 +99,17 @@ pub enum DataKey {
     /// Lets `remove_oracle` unbind every unit the removed oracle owned, so no
     /// unit is left pointing at an oracle that can no longer log.
     OracleUnits(soroban_sdk::Address),
+    InventoryNotified(u64),
+    ReadingIndex(u64),
+    ViolationPage(u64, u32),
+}
+
+#[contracttype]
+#[derive(Clone, Default)]
+pub struct ReadingIndex {
+    pub count: u32,
+    pub sum: i64,
+    pub min: i32,
+    pub max: i32,
+    pub violation_count: u32,
 }

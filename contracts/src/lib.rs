@@ -89,6 +89,10 @@ pub enum Error {
     InvalidEvidenceDigest = 39,
     /// A unit ID appears more than once in a caller-supplied batch.
     DuplicateUnitId = 40,
+    /// Invalid input or operation (e.g., self-revocation, record overwrite).
+    InvalidInput = 41,
+    /// Amount is invalid (zero, negative, or out of bounds).
+    InvalidAmount = 42,
 }
 
 // Alias for issue/docs terminology.
@@ -595,6 +599,8 @@ pub enum DataKey {
     HospitalState(Address),
     /// Request dedup index: hashed Symbol -> request_id
     RequestDedup(Symbol),
+    /// Payment stats recorded flag: payment_id -> bool (prevents double-counting)
+    PaymentRecorded(u64),
 }
 
 /// Metadata for paginated custody trail
@@ -3525,6 +3531,23 @@ impl HealthChainContract {
         Ok(())
     }
 
+    // ── Payment Recording Helpers ──────────────────────────────────────────
+
+    /// Check if a payment has already been recorded in the stats.
+    fn is_recorded(env: &Env, payment_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::PaymentRecorded(payment_id))
+    }
+
+    /// Mark a payment as recorded to prevent duplicate counting.
+    fn mark_recorded(env: &Env, payment_id: u64) {
+        env.storage()
+            .persistent()
+            .set(&DataKey::PaymentRecorded(payment_id), &true);
+        bump_record(env, &DataKey::PaymentRecorded(payment_id));
+    }
+
     /// Permissionless cleanup for disputes that exceeded their arbitration deadline.
     ///
     /// Only a bounded batch of dispute IDs is processed per call to keep costs
@@ -3585,6 +3608,11 @@ impl HealthChainContract {
                 continue;
             }
 
+            // Skip if this payment has already been recorded (prevents double-counting).
+            if Self::is_recorded(&env, payment.id) {
+                continue;
+            }
+
             // Use the gross escrowed amount for the refund; fall back to
             // payment.amount only if the escrow record is missing.
             let refund_amount = env
@@ -3593,6 +3621,11 @@ impl HealthChainContract {
                 .get::<DataKey, crate::payments::EscrowAccount>(&DataKey::EscrowAccount(payment.id))
                 .map(|e| e.locked_amount)
                 .unwrap_or(payment.amount);
+
+            // Validate amount is positive (prevents corruption of stats with zero/negative values).
+            if refund_amount <= 0 {
+                return Err(Error::InvalidAmount);
+            }
 
             payment.status = PaymentStatus::Refunded;
             payment.escrow_released_at = Some(current_time);
@@ -3610,6 +3643,9 @@ impl HealthChainContract {
                 .persistent()
                 .set(&DataKey::Dispute(dispute_id), &dispute);
             bump_record(&env, &DataKey::Dispute(dispute_id));
+
+            // Mark this payment as recorded to prevent duplicate counting on retry.
+            Self::mark_recorded(&env, payment.id);
 
             stats.count_auto_refunded = stats
                 .count_auto_refunded
@@ -4508,12 +4544,24 @@ impl HealthChainContract {
     /// Only a cryptographic hash of the encrypted record reference is stored
     /// on-chain — raw health data never touches the ledger. Emits a
     /// `record_stored` event for audit purposes.
+    ///
+    /// Cannot overwrite an existing record. Use an update mechanism for
+    /// modifications to maintain hash history and detect tampering.
     pub fn store_record(
         env: Env,
         patient: Address,
         record_hash: BytesN<32>,
     ) -> Result<BytesN<32>, Error> {
         patient.require_auth();
+
+        // Prevent overwriting existing records without an update path
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::HealthRecord(patient.clone()))
+        {
+            return Err(Error::InvalidInput);
+        }
 
         let metadata = RecordMetadata {
             record_hash: record_hash.clone(),
@@ -4524,11 +4572,17 @@ impl HealthChainContract {
             .persistent()
             .set(&DataKey::HealthRecord(patient.clone()), &metadata);
 
+        // Extend TTL so the record survives past the default ledger TTL (fix #1430).
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecord(patient.clone()));
+
         // The patient always retains access to their own record.
         env.storage().persistent().set(
             &DataKey::HealthRecordAccess(patient.clone(), patient.clone()),
             &true,
         );
+
+        // Extend TTL for the access entry.
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecordAccess(patient.clone(), patient.clone()));
 
         env.events().publish(
             (
@@ -4575,6 +4629,9 @@ impl HealthChainContract {
             .get(&DataKey::HealthRecord(patient.clone()))
             .ok_or(Error::RecordNotFound)?;
 
+        // Extend TTL on read so accessed records persist (fix #1430).
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecord(patient.clone()));
+
         env.events().publish(
             (
                 symbol_short!("health"),
@@ -4614,6 +4671,9 @@ impl HealthChainContract {
             .persistent()
             .set(&DataKey::HealthRecordAccess(patient.clone(), provider.clone()), &true);
 
+        // Extend TTL so the access entry persists past the default ledger TTL (fix #1430).
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecordAccess(patient.clone(), provider.clone()));
+
         env.events().publish(
             (
                 symbol_short!("health"),
@@ -4628,9 +4688,15 @@ impl HealthChainContract {
 
     /// Revoke a previously granted access for `provider` to `patient`'s health
     /// record. Only the patient may revoke access to their own record.
+    /// Cannot revoke the patient's implicit access to their own record.
     /// Emits an `access_revoked` event for audit purposes.
     pub fn revoke_access(env: Env, patient: Address, provider: Address) -> Result<(), Error> {
         patient.require_auth();
+
+        // Prevent self-revocation: patient cannot revoke their own implicit access
+        if patient == provider {
+            return Err(Error::InvalidInput);
+        }
 
         if !env
             .storage()
@@ -4643,6 +4709,10 @@ impl HealthChainContract {
         env.storage()
             .persistent()
             .remove(&DataKey::HealthRecordAccess(patient.clone(), provider.clone()));
+
+        // Extend TTL for the record itself even though we removed the specific access entry.
+        // This ensures the patient's own record persists (fix #1430).
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecord(patient.clone()));
 
         env.events().publish(
             (
@@ -10149,5 +10219,201 @@ mod test {
             assert_eq!(unit.allocation_timestamp, None);
         });
         assert_eq!(_client.query_by_hospital(&hospital, &0).len(), 0);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // Health Record Security Tests
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #41)")]
+    fn test_revoke_access_self_revocation_should_fail() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their own health record
+        let patient = Address::generate(&env);
+        let record_hash: BytesN<32> = BytesN::from_array(&env, &[1u8; 32]);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &record_hash);
+
+        // Patient attempts to revoke access from themselves (should fail)
+        env.mock_all_auths();
+        client.revoke_access(&patient, &patient);
+    }
+
+    #[test]
+    fn test_revoke_access_provider_revocation_succeeds() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their own health record
+        let patient = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let record_hash: BytesN<32> = BytesN::from_array(&env, &[2u8; 32]);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &record_hash);
+
+        // Grant access to provider
+        env.mock_all_auths();
+        client.grant_access(&patient, &provider);
+
+        // Patient revokes access from provider (should succeed)
+        env.mock_all_auths();
+        client.revoke_access(&patient, &provider);
+
+        // Verify provider can no longer access the record
+        env.mock_all_auths();
+        let result = client.try_get_record(&patient, &provider);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #41)")]
+    fn test_store_record_overwrite_should_fail() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their initial health record
+        let patient = Address::generate(&env);
+        let initial_hash: BytesN<32> = BytesN::from_array(&env, &[3u8; 32]);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &initial_hash);
+
+        // Patient attempts to overwrite their record (should fail)
+        let new_hash: BytesN<32> = BytesN::from_array(&env, &[4u8; 32]);
+        env.mock_all_auths();
+        client.store_record(&patient, &new_hash);
+    }
+
+    #[test]
+    fn test_store_record_initial_storage_succeeds() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their initial health record (should succeed)
+        let patient = Address::generate(&env);
+        let record_hash: BytesN<32> = BytesN::from_array(&env, &[5u8; 32]);
+
+        env.mock_all_auths();
+        let result = client.store_record(&patient, &record_hash);
+
+        // Verify the record was stored
+        assert_eq!(result, record_hash);
+
+        // Verify patient can retrieve their record
+        env.mock_all_auths();
+        let retrieved_hash = client.get_record(&patient, &patient).unwrap();
+        assert_eq!(retrieved_hash, record_hash);
+    }
+
+    #[test]
+    fn test_health_record_ttl_extended_on_write_and_read() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their health record
+        let patient = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let record_hash: BytesN<32> = BytesN::from_array(&env, &[6u8; 32]);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &record_hash);
+
+        env.mock_all_auths();
+        client.grant_access(&patient, &provider);
+
+        // Advance ledger well past the default TTL (535_680 ledgers ≈ 31 days).
+        // If TTL was not extended, the record would be archived and inaccessible.
+        let current_ledger = env.ledger().sequence();
+        env.ledger().set_sequence(current_ledger + 600_000);
+
+        // Record should still be accessible after periodic access (TTL was bumped).
+        env.mock_all_auths();
+        let retrieved = client.get_record(&patient, &patient).unwrap();
+        assert_eq!(retrieved, record_hash);
+
+        // Provider should still have access
+        env.mock_all_auths();
+        let provider_retrieved = client.get_record(&patient, &provider).unwrap();
+        assert_eq!(provider_retrieved, record_hash);
+
+        // Verify access is still granted after TTL extension on grant
+        env.mock_all_auths();
+        assert!(client.verify_access(&patient, &provider));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // Payment Recording Deduplication and Validation Tests
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_duplicate_payment_ids_ignored_on_retry() {
+        let env = Env::default();
+        let (contract_id, admin, hospital, client) = setup_contract_with_hospital(&env);
+
+        // Setup: create a dispute that will expire
+        let bank = Address::generate(&env);
+        env.mock_all_auths();
+        client.register_blood_bank(&bank);
+
+        // Create a payment
+        let payer = Address::generate(&env);
+        let payee = Address::generate(&env);
+        env.mock_all_auths();
+        let payment_id = client.create_payment(
+            &payer,
+            &payee,
+            &1000i128,
+            &None,
+            &None,
+            &None,
+            &None,
+        );
+
+        // Fund the payment to escrow
+        env.mock_all_auths();
+        let _ = client.propose_escrow(&payment_id);
+
+        // Create and get a dispute
+        env.mock_all_auths();
+        let dispute_id = client.raise_dispute(
+            &payer,
+            &payment_id,
+            &String::from_str(&env, "Delivery issue"),
+            &Bytes::from_array(&env, &[1u8; 32]),
+            &Vec::new(&env),
+        );
+
+        // Advance time past dispute deadline (default 72h)
+        env.ledger().set_timestamp(env.ledger().timestamp() + (73 * 3600));
+
+        // Get stats before processing
+        let stats_before = client.get_payment_stats();
+        let count_before = stats_before.count_auto_refunded;
+
+        // Process disputes once
+        env.mock_all_auths();
+        let processed_1 = client.process_expired_disputes(&vec![&env, dispute_id]);
+        assert_eq!(processed_1, 1);
+
+        let stats_after_first = client.get_payment_stats();
+        assert_eq!(stats_after_first.count_auto_refunded, count_before + 1);
+
+        // Process the same dispute again (simulating retry)
+        env.mock_all_auths();
+        let processed_2 = client.process_expired_disputes(&vec![&env, dispute_id]);
+        
+        // Second call should process 0 (not double-count) because payment is already marked
+        assert_eq!(processed_2, 0);
+
+        let stats_after_second = client.get_payment_stats();
+        // Count should not have incremented on second call
+        assert_eq!(stats_after_second.count_auto_refunded, stats_after_first.count_auto_refunded);
+        // Volume should not have changed
+        assert_eq!(stats_after_second.total_auto_refunded, stats_after_first.total_auto_refunded);
     }
 }

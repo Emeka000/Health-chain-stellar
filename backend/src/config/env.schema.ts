@@ -386,4 +386,30 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsString()
   STORAGE_PATH: string = './uploads';
+
+  // ─── Health Records (CryptoReferenceService) ──────────────────────────────
+  // Keyring for AES-256-GCM envelope encryption of storage pointers.
+  // HEALTH_RECORD_ENCRYPTION_KEYS is a JSON object mapping key id -> base64-encoded
+  // 32-byte (256-bit) AES key, e.g. {"key-1":"<base64 of 32 random bytes>"}.
+  // No hard-coded key defaults: keys must come from config or a KMS.
+
+  @ValidateIf((obj) => obj.NODE_ENV !== 'test')
+  @IsString()
+  @IsNotEmpty({
+    message:
+      'HEALTH_RECORD_ENCRYPTION_KEYS is required (JSON map of key id to base64 32-byte AES key)',
+  })
+  @Matches(/^\s*\{[\s\S]*\}\s*$/, {
+    message: 'HEALTH_RECORD_ENCRYPTION_KEYS must be a JSON object',
+  })
+  HEALTH_RECORD_ENCRYPTION_KEYS: string = '';
+
+  @ValidateIf((obj) => obj.NODE_ENV !== 'test')
+  @IsString()
+  @IsNotEmpty({ message: 'HEALTH_RECORD_ACTIVE_KEY_ID is required' })
+  HEALTH_RECORD_ACTIVE_KEY_ID: string = '';
+
+  @IsOptional()
+  @IsUrl({}, { message: 'HEALTH_RECORD_KMS_ENDPOINT must be a valid URL' })
+  HEALTH_RECORD_KMS_ENDPOINT: string = '';
 }
