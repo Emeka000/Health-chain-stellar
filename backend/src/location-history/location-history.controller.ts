@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
@@ -12,6 +13,7 @@ import {
 } from '@nestjs/common';
 
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 
 import { Request } from 'express';
 
@@ -46,7 +48,9 @@ export class LocationHistoryController {
   saveLocation(
     @Param('riderId', ParseUUIDPipe) riderId: string,
     @Body() dto: SaveLocationDto,
+    @Req() req: Request,
   ) {
+    this.assertAuthenticatedRider(riderId, req);
     return this.locationHistoryService.saveLocation(riderId, dto);
   }
 
@@ -55,6 +59,7 @@ export class LocationHistoryController {
    * Save up to 500 location fixes in one request.
    */
   @RequirePermissions(Permission.RECORD_LOCATION)
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @ApiOperation({ summary: 'Post riders :riderId batch' })
   @ApiResponse({ status: 201, description: 'Resource created successfully' })
   @Post('riders/:riderId/batch')
@@ -62,8 +67,32 @@ export class LocationHistoryController {
   batchSaveLocations(
     @Param('riderId', ParseUUIDPipe) riderId: string,
     @Body() dto: BatchSaveLocationsDto,
+    @Req() req: Request,
   ) {
+    this.assertAuthenticatedRider(riderId, req);
     return this.locationHistoryService.batchSaveLocations(riderId, dto);
+  }
+
+  /**
+   * Ensures the authenticated caller is the rider identified by the path
+   * parameter. Riders may only write location points for themselves.
+   */
+  private assertAuthenticatedRider(riderId: string, req: Request): void {
+    const user = (req as Request & { user?: { id?: string; sub?: string } })
+      .user;
+    const authenticatedUserId = user?.id ?? user?.sub;
+
+    if (!authenticatedUserId) {
+      throw new ForbiddenException(
+        'Authenticated rider identity is required to record locations',
+      );
+    }
+
+    if (authenticatedUserId !== riderId) {
+      throw new ForbiddenException(
+        'Riders may only record location points for themselves',
+      );
+    }
   }
 
   /**
