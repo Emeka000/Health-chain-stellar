@@ -4538,11 +4538,17 @@ impl HealthChainContract {
             .persistent()
             .set(&DataKey::HealthRecord(patient.clone()), &metadata);
 
+        // Extend TTL so the record survives past the default ledger TTL (fix #1430).
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecord(patient.clone()));
+
         // The patient always retains access to their own record.
         env.storage().persistent().set(
             &DataKey::HealthRecordAccess(patient.clone(), patient.clone()),
             &true,
         );
+
+        // Extend TTL for the access entry.
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecordAccess(patient.clone(), patient.clone()));
 
         env.events().publish(
             (
@@ -4589,6 +4595,9 @@ impl HealthChainContract {
             .get(&DataKey::HealthRecord(patient.clone()))
             .ok_or(Error::RecordNotFound)?;
 
+        // Extend TTL on read so accessed records persist (fix #1430).
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecord(patient.clone()));
+
         env.events().publish(
             (
                 symbol_short!("health"),
@@ -4628,6 +4637,9 @@ impl HealthChainContract {
             .persistent()
             .set(&DataKey::HealthRecordAccess(patient.clone(), provider.clone()), &true);
 
+        // Extend TTL so the access entry persists past the default ledger TTL (fix #1430).
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecordAccess(patient.clone(), provider.clone()));
+
         env.events().publish(
             (
                 symbol_short!("health"),
@@ -4663,6 +4675,10 @@ impl HealthChainContract {
         env.storage()
             .persistent()
             .remove(&DataKey::HealthRecordAccess(patient.clone(), provider.clone()));
+
+        // Extend TTL for the record itself even though we removed the specific access entry.
+        // This ensures the patient's own record persists (fix #1430).
+        storage_lifecycle::bump_record(&env, &DataKey::HealthRecord(patient.clone()));
 
         env.events().publish(
             (
@@ -10258,5 +10274,41 @@ mod test {
         env.mock_all_auths();
         let retrieved_hash = client.get_record(&patient, &patient).unwrap();
         assert_eq!(retrieved_hash, record_hash);
+    }
+
+    #[test]
+    fn test_health_record_ttl_extended_on_write_and_read() {
+        let env = Env::default();
+        let (_contract_id, _admin, _hospital, client) = setup_contract_with_hospital(&env);
+
+        // A patient stores their health record
+        let patient = Address::generate(&env);
+        let provider = Address::generate(&env);
+        let record_hash: BytesN<32> = BytesN::from_array(&env, &[6u8; 32]);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &record_hash);
+
+        env.mock_all_auths();
+        client.grant_access(&patient, &provider);
+
+        // Advance ledger well past the default TTL (535_680 ledgers ≈ 31 days).
+        // If TTL was not extended, the record would be archived and inaccessible.
+        let current_ledger = env.ledger().sequence();
+        env.ledger().set_sequence(current_ledger + 600_000);
+
+        // Record should still be accessible after periodic access (TTL was bumped).
+        env.mock_all_auths();
+        let retrieved = client.get_record(&patient, &patient).unwrap();
+        assert_eq!(retrieved, record_hash);
+
+        // Provider should still have access
+        env.mock_all_auths();
+        let provider_retrieved = client.get_record(&patient, &provider).unwrap();
+        assert_eq!(provider_retrieved, record_hash);
+
+        // Verify access is still granted after TTL extension on grant
+        env.mock_all_auths();
+        assert!(client.verify_access(&patient, &provider));
     }
 }
