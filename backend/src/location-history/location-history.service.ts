@@ -1,4 +1,11 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 
@@ -53,6 +60,9 @@ const RETENTION_DAYS = 30;
 /** Default Douglas-Peucker epsilon in degrees (~11 m). */
 const DEFAULT_DP_EPSILON = 0.0001;
 
+/** Default maximum allowed clock skew for client-supplied recordedAt (ms). */
+const DEFAULT_MAX_RECORDED_AT_SKEW_MS = 5 * 60 * 1000;
+
 @Injectable()
 export class LocationHistoryService {
   private readonly logger = new Logger(LocationHistoryService.name);
@@ -60,6 +70,7 @@ export class LocationHistoryService {
   constructor(
     @InjectRepository(LocationHistoryEntity)
     private readonly locationRepository: Repository<LocationHistoryEntity>,
+    private readonly configService: ConfigService,
   ) {}
 
   // ── Write operations ────────────────────────────────────────────────
@@ -68,6 +79,12 @@ export class LocationHistoryService {
     riderId: string,
     dto: SaveLocationDto,
   ): Promise<LocationHistoryEntity> {
+    if (dto.orderId) {
+      await this.assertOrderAssignedToRider(riderId, dto.orderId);
+    }
+
+    const recordedAt = this.resolveRecordedAt(dto.recordedAt);
+
     const entity = this.locationRepository.create({
       riderId,
       orderId: dto.orderId ?? null,
@@ -77,7 +94,7 @@ export class LocationHistoryService {
       speed: dto.speed ?? null,
       heading: dto.heading ?? null,
       altitude: dto.altitude ?? null,
-      recordedAt: dto.recordedAt ? new Date(dto.recordedAt) : new Date(),
+      recordedAt,
     });
 
     return this.locationRepository.save(entity);
@@ -87,6 +104,15 @@ export class LocationHistoryService {
     riderId: string,
     dto: BatchSaveLocationsDto,
   ): Promise<{ saved: number }> {
+    const orderIds = new Set(
+      dto.locations
+        .map((loc) => loc.orderId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    for (const orderId of orderIds) {
+      await this.assertOrderAssignedToRider(riderId, orderId);
+    }
+
     const entities = dto.locations.map((loc) =>
       this.locationRepository.create({
         riderId,
@@ -97,7 +123,7 @@ export class LocationHistoryService {
         speed: loc.speed ?? null,
         heading: loc.heading ?? null,
         altitude: loc.altitude ?? null,
-        recordedAt: loc.recordedAt ? new Date(loc.recordedAt) : new Date(),
+        recordedAt: this.resolveRecordedAt(loc.recordedAt),
       }),
     );
 
@@ -302,6 +328,70 @@ export class LocationHistoryService {
   }
 
   // ── Private helpers ─────────────────────────────────────────────────
+
+  /**
+   * Ensures the given order is assigned to the given rider. Throws
+   * ForbiddenException when the rider has no recorded assignment for the order.
+   */
+  private async assertOrderAssignedToRider(
+    riderId: string,
+    orderId: string,
+  ): Promise<void> {
+    const assignment = await this.locationRepository.findOne({
+      where: { orderId, riderId },
+      select: ['id'],
+    });
+
+    if (!assignment) {
+      throw new ForbiddenException(
+        `Order ${orderId} is not assigned to rider ${riderId}`,
+      );
+    }
+  }
+
+  /**
+   * Validates a client-supplied recordedAt against [now - maxSkew, now].
+   * Returns the parsed Date, or the current time when no value is supplied.
+   */
+  private resolveRecordedAt(recordedAt?: string | Date): Date {
+    const now = new Date();
+    if (recordedAt === undefined || recordedAt === null) {
+      return now;
+    }
+
+    const parsed = recordedAt instanceof Date ? recordedAt : new Date(recordedAt);
+    if (Number.isNaN(parsed.getTime())) {
+      throw new BadRequestException('recordedAt must be a valid ISO timestamp');
+    }
+
+    const maxSkewMs = this.getMaxRecordedAtSkewMs();
+    const earliest = now.getTime() - maxSkewMs;
+
+    if (parsed.getTime() > now.getTime()) {
+      throw new BadRequestException(
+        'recordedAt must not be in the future',
+      );
+    }
+    if (parsed.getTime() < earliest) {
+      throw new BadRequestException(
+        `recordedAt is too far in the past (max skew ${maxSkewMs} ms)`,
+      );
+    }
+
+    return parsed;
+  }
+
+  private getMaxRecordedAtSkewMs(): number {
+    const configured = Number(
+      this.configService?.get<string | number>(
+        'LOCATION_MAX_RECORDED_AT_SKEW_MS',
+      ),
+    );
+    if (Number.isFinite(configured) && configured >= 0) {
+      return configured;
+    }
+    return DEFAULT_MAX_RECORDED_AT_SKEW_MS;
+  }
 
   private async getRiderIdForOrder(orderId: string): Promise<string> {
     const record = await this.locationRepository.findOne({

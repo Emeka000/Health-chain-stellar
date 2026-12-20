@@ -161,22 +161,28 @@ export class BlockchainController {
       throw new BadRequestException('Callback is stale');
     }
 
-    // Only reject a replay once the callback has actually been processed.
-    // The idempotency key is set after successful processing so that a
-    // failed attempt can be retried with the same eventId.
-    const alreadyProcessed =
-      await this.sorobanService.isCallbackProcessed(callback.eventId);
+    // Atomically claim the event before processing so that concurrent
+    // deliveries of the same callback cannot both pass the replay check.
+    // The claim is released on failure so that a failed attempt can be
+    // retried with the same eventId.
+    const claimed = await this.sorobanService.claimCallbackProcessing(
+      callback.eventId,
+    );
 
-    if (alreadyProcessed) {
+    if (!claimed) {
       this.logger.warn('Blockchain callback replay detected', {
         eventId: callback.eventId,
       });
       throw new ConflictException('Replay callback detected');
     }
 
-    await this.sorobanService.processWebhookCallback(callback);
-
-    await this.sorobanService.markCallbackProcessed(callback.eventId);
+    try {
+      await this.sorobanService.processWebhookCallback(callback);
+      await this.sorobanService.markCallbackProcessed(callback.eventId);
+    } catch (error) {
+      await this.sorobanService.releaseCallbackClaim(callback.eventId);
+      throw error;
+    }
 
     this.logger.log('Blockchain callback processed successfully', {
       eventId: callback.eventId,
