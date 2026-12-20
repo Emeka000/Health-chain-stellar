@@ -17,6 +17,16 @@ A workflow expires if `confirm_delivery` is not called within 6 hours of `alloca
 
 ---
 
+## Payment Modes
+
+Settlement is **token-required only**. Both `release_payment` and
+`refund_payment` reject any call where no token is configured, returning an
+error before any state change. There is no bookkeeping-only (no-token) mode:
+the coordinator does not support settling or refunding payments without a
+token, and no such branch exists in the settlement helpers.
+
+---
+
 ## Workflow Identity
 
 A workflow is keyed by its `request_id` (a `u64`). There is no separate

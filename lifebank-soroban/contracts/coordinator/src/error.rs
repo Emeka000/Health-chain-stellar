@@ -53,8 +53,10 @@ pub enum CoordinatorError {
     UnitCompromised = 852,
     /// The cross-contract `is_compromised` query failed.
     TemperatureCheckFailed = 853,
-    /// A cross-contract call to the requests contract failed.
-    RequestUpdateFailed = 854,
     /// finalize_settlement was called before the hospital confirmed receipt.
     ReceiptNotConfirmed = 855,
+    PaymentNotLocked = 856,
+    PaymentNotEscrowed = 857,
+    PaymentPayerMismatch = 858,
+    PaymentUnitMismatch = 859,
 }

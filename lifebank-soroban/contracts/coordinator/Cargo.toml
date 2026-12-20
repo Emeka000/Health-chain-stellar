@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 soroban-sdk = { workspace = true }
+request-contract = { path = "../requests" }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
@@ -17,3 +18,4 @@ request-contract  = { path = "../requests" }
 inventory-contract = { path = "../inventory" }
 payment-contract  = { path = "../payments" }
 delivery-contract = { path = "../delivery" }
+temperature-contract = { path = "../temperature" }

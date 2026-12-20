@@ -1,7 +1,18 @@
 use soroban_sdk::contracterror;
 
+/// Error codes returned by the temperature contract.
+///
+/// | Code | Variant | Meaning |
+/// |------|---------|---------|
+/// | 1 | `AlreadyInitialized` | Contract has already been initialized |
+/// | 2 | `Unauthorized` | Caller is not authorized for this action |
+/// | 3 | `ContractPaused` | Contract is paused |
+/// | 4 | `InvalidThreshold` | Threshold bounds are invalid (min >= max or out of band) |
+/// | 5 | `PendingChangeExists` | A threshold change is already pending for this unit |
+/// | 6 | `ThresholdAlreadySet` | Proposed threshold equals the currently active threshold |
+/// | 7 | `UnitNotCompromised` | Unit is not in a compromised state |
 #[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum ContractError {
     Unauthorized = 600,
@@ -30,4 +41,10 @@ pub enum ContractError {
     PaymentUnitMismatch = 615,
     /// Cross-contract call to inventory failed
     InventoryCallFailed = 616,
+    UnitNotCompromised = 617,
+    UnitAlreadyQuarantined = 618,
+    ResetReasonRequired = 619,
+    ReadingIndexIncomplete = 620,
+    ReadingLimitReached = 621,
+    ThresholdAlreadySet = 622,
 }
