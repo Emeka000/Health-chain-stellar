@@ -91,6 +91,8 @@ pub enum Error {
     DuplicateUnitId = 40,
     /// Invalid input or operation (e.g., self-revocation, record overwrite).
     InvalidInput = 41,
+    /// Amount is invalid (zero, negative, or out of bounds).
+    InvalidAmount = 42,
 }
 
 // Alias for issue/docs terminology.
@@ -597,6 +599,8 @@ pub enum DataKey {
     HospitalState(Address),
     /// Request dedup index: hashed Symbol -> request_id
     RequestDedup(Symbol),
+    /// Payment stats recorded flag: payment_id -> bool (prevents double-counting)
+    PaymentRecorded(u64),
 }
 
 /// Metadata for paginated custody trail
@@ -3527,6 +3531,23 @@ impl HealthChainContract {
         Ok(())
     }
 
+    // ── Payment Recording Helpers ──────────────────────────────────────────
+
+    /// Check if a payment has already been recorded in the stats.
+    fn is_recorded(env: &Env, payment_id: u64) -> bool {
+        env.storage()
+            .persistent()
+            .has(&DataKey::PaymentRecorded(payment_id))
+    }
+
+    /// Mark a payment as recorded to prevent duplicate counting.
+    fn mark_recorded(env: &Env, payment_id: u64) {
+        env.storage()
+            .persistent()
+            .set(&DataKey::PaymentRecorded(payment_id), &true);
+        bump_record(env, &DataKey::PaymentRecorded(payment_id));
+    }
+
     /// Permissionless cleanup for disputes that exceeded their arbitration deadline.
     ///
     /// Only a bounded batch of dispute IDs is processed per call to keep costs
@@ -3587,6 +3608,11 @@ impl HealthChainContract {
                 continue;
             }
 
+            // Skip if this payment has already been recorded (prevents double-counting).
+            if Self::is_recorded(&env, payment.id) {
+                continue;
+            }
+
             // Use the gross escrowed amount for the refund; fall back to
             // payment.amount only if the escrow record is missing.
             let refund_amount = env
@@ -3595,6 +3621,11 @@ impl HealthChainContract {
                 .get::<DataKey, crate::payments::EscrowAccount>(&DataKey::EscrowAccount(payment.id))
                 .map(|e| e.locked_amount)
                 .unwrap_or(payment.amount);
+
+            // Validate amount is positive (prevents corruption of stats with zero/negative values).
+            if refund_amount <= 0 {
+                return Err(Error::InvalidAmount);
+            }
 
             payment.status = PaymentStatus::Refunded;
             payment.escrow_released_at = Some(current_time);
@@ -3612,6 +3643,9 @@ impl HealthChainContract {
                 .persistent()
                 .set(&DataKey::Dispute(dispute_id), &dispute);
             bump_record(&env, &DataKey::Dispute(dispute_id));
+
+            // Mark this payment as recorded to prevent duplicate counting on retry.
+            Self::mark_recorded(&env, payment.id);
 
             stats.count_auto_refunded = stats
                 .count_auto_refunded
@@ -10310,5 +10344,76 @@ mod test {
         // Verify access is still granted after TTL extension on grant
         env.mock_all_auths();
         assert!(client.verify_access(&patient, &provider));
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // Payment Recording Deduplication and Validation Tests
+    // ─────────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_duplicate_payment_ids_ignored_on_retry() {
+        let env = Env::default();
+        let (contract_id, admin, hospital, client) = setup_contract_with_hospital(&env);
+
+        // Setup: create a dispute that will expire
+        let bank = Address::generate(&env);
+        env.mock_all_auths();
+        client.register_blood_bank(&bank);
+
+        // Create a payment
+        let payer = Address::generate(&env);
+        let payee = Address::generate(&env);
+        env.mock_all_auths();
+        let payment_id = client.create_payment(
+            &payer,
+            &payee,
+            &1000i128,
+            &None,
+            &None,
+            &None,
+            &None,
+        );
+
+        // Fund the payment to escrow
+        env.mock_all_auths();
+        let _ = client.propose_escrow(&payment_id);
+
+        // Create and get a dispute
+        env.mock_all_auths();
+        let dispute_id = client.raise_dispute(
+            &payer,
+            &payment_id,
+            &String::from_str(&env, "Delivery issue"),
+            &Bytes::from_array(&env, &[1u8; 32]),
+            &Vec::new(&env),
+        );
+
+        // Advance time past dispute deadline (default 72h)
+        env.ledger().set_timestamp(env.ledger().timestamp() + (73 * 3600));
+
+        // Get stats before processing
+        let stats_before = client.get_payment_stats();
+        let count_before = stats_before.count_auto_refunded;
+
+        // Process disputes once
+        env.mock_all_auths();
+        let processed_1 = client.process_expired_disputes(&vec![&env, dispute_id]);
+        assert_eq!(processed_1, 1);
+
+        let stats_after_first = client.get_payment_stats();
+        assert_eq!(stats_after_first.count_auto_refunded, count_before + 1);
+
+        // Process the same dispute again (simulating retry)
+        env.mock_all_auths();
+        let processed_2 = client.process_expired_disputes(&vec![&env, dispute_id]);
+        
+        // Second call should process 0 (not double-count) because payment is already marked
+        assert_eq!(processed_2, 0);
+
+        let stats_after_second = client.get_payment_stats();
+        // Count should not have incremented on second call
+        assert_eq!(stats_after_second.count_auto_refunded, stats_after_first.count_auto_refunded);
+        // Volume should not have changed
+        assert_eq!(stats_after_second.total_auto_refunded, stats_after_first.total_auto_refunded);
     }
 }
