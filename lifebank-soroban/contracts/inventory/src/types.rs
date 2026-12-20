@@ -393,6 +393,7 @@ pub enum DataKey {
     AvailableBloodTypeIndexPage(BloodType, u32),
     AvailableBloodTypeIndexSlot(u64),
     TemperatureContractId,
+    CoordinatorContractId,
 }
 
 /// Reservation record for blood units locked for a specific requester

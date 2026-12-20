@@ -29,6 +29,8 @@ pub struct ReportingPeriod {
 pub struct MetricsSnapshot {
     /// Period bucket index (floor(timestamp / duration_secs)).
     pub period_index: u64,
+    /// Granularity of the period bucket this snapshot belongs to.
+    pub period_type: PeriodType,
     pub total_donations: u64,
     pub total_requests: u64,
     pub total_deliveries: u64,
@@ -67,7 +69,10 @@ pub enum DataKey {
     TotalRequests,
     TotalDeliveries,
     TotalPaymentsReleased,
-    TotalVolume,
+    /// Per-token lifetime volume — persistent storage.
+    /// Migration note: previously a unit variant; existing stored entries
+    /// under the old key must be re-keyed per token on upgrade.
+    TotalVolume(Address),
     /// Ledger timestamp of the most recent metric write — persistent storage.
     /// Kept separately from the per-period snapshots so lifetime aggregates can
     /// report a genuine ingestion time instead of the current ledger time.
