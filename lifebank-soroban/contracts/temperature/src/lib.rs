@@ -9,8 +9,10 @@ use crate::error::ContractError;
 use crate::types::{
     DataKey, PendingThresholdChange, TemperatureReading, TemperatureSummary, TemperatureThreshold,
 };
+use soroban_sdk::{
+    contract, contractclient, contractevent, contractimpl, Address, Env, String, Vec,
+};
 pub use types::ExcursionSummary;
-use soroban_sdk::{contract, contractclient, contractevent, contractimpl, Address, Env, Vec};
 
 #[contractevent(topics = ["threshold", "proposed"], data_format = "vec")]
 pub struct ThresholdProposed {
@@ -25,6 +27,12 @@ pub struct ThresholdApplied {
     pub unit_id: u64,
     pub min_celsius_x100: i32,
     pub max_celsius_x100: i32,
+}
+
+#[contractevent(topics = ["threshold", "cancelled"], data_format = "vec")]
+pub struct ThresholdChangeCancelled {
+    pub unit_id: u64,
+    pub admin: Address,
 }
 
 #[contractevent(topics = ["oracle", "added"], data_format = "single-value")]
@@ -50,9 +58,11 @@ pub struct ExcursionReported {
     pub violation_count: u32,
 }
 
-#[contractevent(topics = ["temp", "reset"], data_format = "single-value")]
+#[contractevent(topics = ["temp", "reset"], data_format = "vec")]
 pub struct CompromisedReset {
     pub unit_id: u64,
+    pub admin: Address,
+    pub reason: String,
 }
 
 #[contractevent(topics = ["temp", "compromised"], data_format = "vec")]
@@ -183,7 +193,7 @@ impl TemperatureContract {
         // admin keep a change permanently out of reach of the timelock.
         let pending_key = DataKey::PendingThresholdChange(unit_id);
         if env.storage().persistent().has(&pending_key) {
-            return Err(ContractError::PendingChangeExists);
+            return Err(ContractError::ThresholdAlreadyPending);
         }
 
         let effective_at = env.ledger().timestamp() + GOVERNANCE_DELAY_SECONDS;
@@ -195,7 +205,9 @@ impl TemperatureContract {
             proposed_by: admin.clone(),
         };
 
-        env.storage().persistent().set(&pending_key, &pending_change);
+        env.storage()
+            .persistent()
+            .set(&pending_key, &pending_change);
         // Keep the pending entry alive past its effective_at so it cannot
         // archive before the timelock elapses.
         env.storage().persistent().extend_ttl(
@@ -281,6 +293,26 @@ impl TemperatureContract {
         }
         .publish(&env);
 
+        Ok(())
+    }
+
+    /// Cancel a pending proposal without changing the active threshold.
+    pub fn cancel_threshold_change(
+        env: Env,
+        admin: Address,
+        unit_id: u64,
+    ) -> Result<(), ContractError> {
+        storage::bump_instance_ttl(&env);
+        admin.require_auth();
+        if admin != storage::get_admin(&env) {
+            return Err(ContractError::Unauthorized);
+        }
+        let key = DataKey::PendingThresholdChange(unit_id);
+        if !env.storage().persistent().has(&key) {
+            return Err(ContractError::NoPendingChange);
+        }
+        env.storage().persistent().remove(&key);
+        ThresholdChangeCancelled { unit_id, admin }.publish(&env);
         Ok(())
     }
 
@@ -586,34 +618,11 @@ impl TemperatureContract {
                     .try_mark_compromised_by_temperature(&env.current_contract_address(), &unit_id)
                     .map_err(|_| ContractError::InventoryCallFailed)?
                     .map_err(|_| ContractError::InventoryCallFailed)?;
+                storage::set_persistent(&env, &DataKey::InventoryNotified(unit_id), &true);
             }
         }
 
-        // Use the cached "current page" cursor so insertion is O(1) instead
-        // of rescanning every page from 0 on each call.
-        let mut page_num = storage::get_current_page(&env, unit_id);
-        let mut len = storage::get_temp_page_len(&env, unit_id, page_num);
-        if len >= PAGE_SIZE {
-            page_num = page_num.saturating_add(1);
-            len = 0;
-        }
-        let position = len;
-
-        let mut page = storage::get_temp_page(&env, unit_id, page_num);
-
-        while page.len() < position {
-            page.push_back(TemperatureReading::default());
-        }
-
-        if page.len() == position {
-            page.push_back(reading);
-        } else {
-            page.set(position, reading);
-        }
-
-        storage::set_temp_page(&env, unit_id, page_num, &page);
-        storage::set_temp_page_len(&env, unit_id, page_num, position.saturating_add(1)); // Prevent overflow
-        storage::set_current_page(&env, unit_id, page_num);
+        storage::record_reading(&env, unit_id, &reading)?;
 
         Ok(())
     }
@@ -625,46 +634,37 @@ impl TemperatureContract {
         page_size: u32,
     ) -> Result<Vec<TemperatureReading>, ContractError> {
         storage::bump_instance_ttl(&env);
-        let page_size = page_size.min(100);
-        let mut violations = Vec::new(&env);
-        let mut collected = 0u32;
-        let mut seen = 0u32;
-        let skip = page.saturating_mul(page_size);
-
-        let mut page_num: u32 = 0;
-
-        loop {
-            let page_len = storage::get_temp_page_len(&env, unit_id, page_num);
-            if page_len == 0 && page_num > 0 {
-                break;
-            }
-            if page_len == 0 {
-                page_num = page_num.saturating_add(1);
-                continue;
-            }
-
-            let page_data = storage::get_temp_page(&env, unit_id, page_num);
-            for i in 0..page_len {
-                let reading = page_data.get(i).unwrap_or_default();
-                if reading.is_violation {
-                    if seen >= skip && collected < page_size {
-                        violations.push_back(reading);
-                        collected = collected.saturating_add(1);
-                    }
-                    seen = seen.saturating_add(1);
-                    if collected >= page_size {
-                        return Ok(violations);
-                    }
-                }
-            }
-
-            page_num = page_num.saturating_add(1);
+        let (start, end) = storage::page_bounds(page, page_size);
+        let mut readings = Vec::new(&env);
+        if start == end {
+            return Ok(readings);
         }
-
-        Ok(violations)
+        let index = storage::complete_index(&env, unit_id)?;
+        let mut position = start;
+        let end = end.min(u64::from(index.violation_count));
+        while position < end {
+            let page_number = (position / u64::from(PAGE_SIZE)) as u32;
+            let key = DataKey::ViolationPage(unit_id, page_number);
+            let values: Vec<TemperatureReading> = env
+                .storage()
+                .persistent()
+                .get(&key)
+                .ok_or(ContractError::ReadingIndexIncomplete)?;
+            let offset = (position % u64::from(PAGE_SIZE)) as u32;
+            let take = (end - position).min(u64::from(PAGE_SIZE - offset)) as u32;
+            for index in offset..offset + take {
+                readings.push_back(
+                    values
+                        .get(index)
+                        .ok_or(ContractError::ReadingIndexIncomplete)?,
+                );
+            }
+            position += u64::from(take);
+        }
+        Ok(readings)
     }
 
-    /// Get all temperature readings for a blood unit (paginated)
+    /// Get temperature readings in chronological order, with at most 100 results.
     pub fn get_readings(
         env: Env,
         unit_id: u64,
@@ -672,107 +672,51 @@ impl TemperatureContract {
         page_size: u32,
     ) -> Result<Vec<TemperatureReading>, ContractError> {
         storage::bump_instance_ttl(&env);
-        let page_size = page_size.min(100);
-        let mut all_readings = Vec::new(&env);
-        let mut collected = 0u32;
-        let mut seen = 0u32;
-        let skip = page.saturating_mul(page_size);
-
-        let mut page_num: u32 = 0;
-        loop {
-            let page_len = storage::get_temp_page_len(&env, unit_id, page_num);
-
-            if page_len == 0 && page_num > 0 {
-                break;
+        let (start, end) = storage::page_bounds(page, page_size);
+        let count = storage::reading_count(&env, unit_id);
+        let mut readings = Vec::new(&env);
+        let mut position = start;
+        while position < end.min(count) {
+            let page_number = (position / u64::from(PAGE_SIZE)) as u32;
+            let values = storage::get_temp_page(&env, unit_id, page_number);
+            let offset = (position % u64::from(PAGE_SIZE)) as u32;
+            let page_end = end
+                .min(count)
+                .min(position - u64::from(offset) + u64::from(PAGE_SIZE));
+            for index in offset..offset + (page_end - position) as u32 {
+                readings.push_back(
+                    values
+                        .get(index)
+                        .ok_or(ContractError::ReadingIndexIncomplete)?,
+                );
             }
-
-            if page_len == 0 {
-                page_num = page_num.saturating_add(1);
-                continue;
-            }
-
-            let page_data = storage::get_temp_page(&env, unit_id, page_num);
-
-            for i in 0..page_len {
-                let reading = page_data.get(i).unwrap_or_default();
-                if seen >= skip && collected < page_size {
-                    all_readings.push_back(reading);
-                    collected = collected.saturating_add(1);
-                }
-                seen = seen.saturating_add(1);
-                if collected >= page_size {
-                    return Ok(all_readings);
-                }
-            }
-
-            page_num = page_num.saturating_add(1);
+            position = page_end;
         }
-
-        Ok(all_readings)
+        Ok(readings)
     }
 
-    /// Get temperature summary statistics for a blood unit
-    /// Uses i64 accumulator to prevent overflow with large datasets
+    /// Index at most one historical page. Returns true once the index is current.
+    pub fn backfill_reading_index(env: Env, unit_id: u64) -> Result<bool, ContractError> {
+        storage::bump_instance_ttl(&env);
+        storage::backfill_reading_index(&env, unit_id)
+    }
+
+    /// Return the running temperature statistics for a blood unit.
     pub fn get_temperature_summary(
         env: Env,
         unit_id: u64,
     ) -> Result<TemperatureSummary, ContractError> {
         storage::bump_instance_ttl(&env);
-        let mut count: u32 = 0;
-        let mut sum: i64 = 0; // Use i64 to prevent overflow
-        let mut min_temp: i32 = i32::MAX;
-        let mut max_temp: i32 = i32::MIN;
-        let mut violation_count: u32 = 0;
-
-        let mut page_num: u32 = 0;
-        loop {
-            let page_len = storage::get_temp_page_len(&env, unit_id, page_num);
-
-            if page_len == 0 && page_num > 0 {
-                break;
-            }
-
-            if page_len == 0 {
-                page_num = page_num.saturating_add(1); // Prevent overflow
-                continue;
-            }
-
-            let page = storage::get_temp_page(&env, unit_id, page_num);
-
-            for i in 0..page_len {
-                let reading = page.get(i).unwrap_or_default();
-
-                // Use i64 for accumulation to prevent overflow
-                sum += reading.temperature_celsius_x100 as i64;
-                count = count.saturating_add(1); // Prevent overflow
-
-                if reading.temperature_celsius_x100 < min_temp {
-                    min_temp = reading.temperature_celsius_x100;
-                }
-                if reading.temperature_celsius_x100 > max_temp {
-                    max_temp = reading.temperature_celsius_x100;
-                }
-                if reading.is_violation {
-                    violation_count = violation_count.saturating_add(1); // Prevent overflow
-                }
-            }
-
-            page_num = page_num.saturating_add(1); // Prevent overflow
-        }
-
-        if count == 0 {
+        let index = storage::complete_index(&env, unit_id)?;
+        if index.count == 0 {
             return Err(ContractError::UnitNotFound);
         }
-
-        // Safe to cast back to i32 after division since individual readings fit in i32
-        let avg_celsius_x100 = (sum / count as i64) as i32;
-
         Ok(TemperatureSummary {
-            count,
-            avg_celsius_x100,
-            min_celsius_x100: min_temp,
-            max_celsius_x100: max_temp,
-            violation_count,
+            count: index.count,
+            avg_celsius_x100: (index.sum / i64::from(index.count)) as i32,
+            min_celsius_x100: index.min,
+            max_celsius_x100: index.max,
+            violation_count: index.violation_count,
         })
     }
 
@@ -830,10 +774,13 @@ impl TemperatureContract {
     ///
     /// # Errors
     /// - `Unauthorized`: Caller is not the admin
+    /// - `UnitAlreadyQuarantined`: Inventory quarantine prevents reset
+    /// - `ResetReasonRequired`: The reason was empty
     pub fn reset_compromised_status(
         env: Env,
         admin: Address,
         unit_id: u64,
+        reason: String,
     ) -> Result<(), ContractError> {
         storage::bump_instance_ttl(&env);
         admin.require_auth();
@@ -842,6 +789,19 @@ impl TemperatureContract {
         let stored_admin = storage::get_admin(&env);
         if admin != stored_admin {
             return Err(ContractError::Unauthorized);
+        }
+
+        // Older deployments recorded only the compromise flag. Treat it as
+        // a quarantine when inventory was configured and no receipt exists.
+        let persistent = env.storage().persistent();
+        if persistent.has(&DataKey::InventoryNotified(unit_id))
+            || (Self::is_compromised(env.clone(), unit_id)
+                && env.storage().instance().has(&DataKey::InventoryContract))
+        {
+            return Err(ContractError::UnitAlreadyQuarantined);
+        }
+        if reason.is_empty() {
+            return Err(ContractError::ResetReasonRequired);
         }
 
         let streak_key = DataKey::ConsecutiveViolationStreak(unit_id);
@@ -859,7 +819,12 @@ impl TemperatureContract {
             ORACLE_BUMP_TO,
         );
 
-        CompromisedReset { unit_id }.publish(&env);
+        CompromisedReset {
+            unit_id,
+            admin,
+            reason,
+        }
+        .publish(&env);
 
         Ok(())
     }
@@ -1031,8 +996,7 @@ impl TemperatureContract {
             return Err(ContractError::ExcursionSummaryMismatch);
         }
 
-        // Only an active compromise (live streak >= threshold) may dispute a
-        // payment. Stale violations after a streak reset must not count.
+        // Escalation requires a compromise that has not been cleared.
         if !Self::is_compromised(env.clone(), unit_id) {
             return Err(ContractError::UnitNotCompromised);
         }
@@ -1068,7 +1032,11 @@ impl TemperatureContract {
         };
 
         coord_client
-            .try_flag_temperature_breach(&caller, &payment_id, &verified_summary)
+            .try_flag_temperature_breach(
+                &env.current_contract_address(),
+                &payment_id,
+                &verified_summary,
+            )
             .map_err(|_| ContractError::CoordinatorCallFailed)?
             .map_err(|_| ContractError::CoordinatorCallFailed)?;
 
@@ -1178,9 +1146,10 @@ mod tests {
     #[contractimpl]
     impl InventoryMock {
         pub fn set_temperature_contract(env: Env, temperature_contract: Address) {
-            env.storage()
-                .instance()
-                .set(&InventoryMockKey::TemperatureContract, &temperature_contract);
+            env.storage().instance().set(
+                &InventoryMockKey::TemperatureContract,
+                &temperature_contract,
+            );
         }
 
         pub fn mark_compromised_by_temperature(
@@ -1231,6 +1200,91 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_threshold_proposal_requires_admin_and_allows_reproposal() {
+        let (_env, admin, oracle, client) = create_test_contract();
+        let unit = 42;
+        client.propose_threshold_change(&admin, &unit, &200, &600);
+        assert_eq!(
+            client.try_cancel_threshold_change(&oracle, &unit),
+            Err(Ok(ContractError::Unauthorized)),
+        );
+        client.cancel_threshold_change(&admin, &unit);
+        assert!(client.get_pending_threshold_change(&unit).is_none());
+        client.propose_threshold_change(&admin, &unit, &100, &500);
+        assert_eq!(
+            client
+                .get_pending_threshold_change(&unit)
+                .unwrap()
+                .new_min_celsius_x100,
+            100
+        );
+    }
+
+    #[test]
+    fn long_history_has_constant_summary_cost_and_direct_pagination() {
+        let (env, admin, oracle, client) = create_test_contract();
+        let unit = 42;
+        client.set_threshold(&admin, &unit, &200, &600);
+        let mut budget = env.cost_estimate().budget();
+        budget.reset_unlimited();
+        client.log_reading(&oracle, &unit, &400);
+        client.get_temperature_summary(&unit);
+        let short_history_reads = env.cost_estimate().resources().memory_read_entries;
+        env.as_contract(&client.address, || {
+            for _ in 0..501 {
+                for temperature_celsius_x100 in [900, 400] {
+                    storage::record_reading(
+                        &env,
+                        unit,
+                        &TemperatureReading {
+                            temperature_celsius_x100,
+                            timestamp: 0,
+                            is_violation: temperature_celsius_x100 == 900,
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        budget.reset_default();
+        let summary = client.get_temperature_summary(&unit);
+        assert_eq!(
+            env.cost_estimate().resources().memory_read_entries,
+            short_history_reads
+        );
+        assert_eq!(summary.count, 1003);
+        assert_eq!(summary.violation_count, 501);
+        assert_eq!(summary.min_celsius_x100, 400);
+        assert_eq!(summary.max_celsius_x100, 900);
+        assert_eq!(client.get_readings(&unit, &10, &100).len(), 3);
+        assert_eq!(client.get_violations(&unit, &5, &100).len(), 1);
+    }
+
+    #[test]
+    fn historical_pages_can_be_indexed_while_readings_continue() {
+        let (env, admin, oracle, client) = create_test_contract();
+        let unit = 42;
+        client.set_threshold(&admin, &unit, &200, &600);
+        for _ in 0..21 {
+            client.log_reading(&oracle, &unit, &400);
+        }
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ReadingIndex(unit));
+        });
+        assert_eq!(
+            client.try_get_temperature_summary(&unit),
+            Err(Ok(ContractError::ReadingIndexIncomplete)),
+        );
+        assert!(!client.backfill_reading_index(&unit));
+        client.log_reading(&oracle, &unit, &800);
+        assert!(client.backfill_reading_index(&unit));
+        assert_eq!(client.get_temperature_summary(&unit).count, 22);
+        assert_eq!(client.get_violations(&unit, &0, &1).len(), 1);
+    }
+
+    #[test]
     fn third_consecutive_violation_emits_event_and_compromises_inventory_unit() {
         let env = Env::default();
         env.mock_all_auths();
@@ -1255,21 +1309,17 @@ mod tests {
         client.log_reading(&oracle, &unit_id, &900);
         client.log_reading(&oracle, &unit_id, &900);
 
-        assert!(client.is_compromised(&unit_id));
-        assert!(inventory.is_compromised(&unit_id));
         let compromised_event = env
             .events()
             .all()
             .iter()
             .find(|(_, topics, _)| {
                 topics.iter().any(|topic| {
-                    Symbol::try_from_val(&env, &topic)
-                        == Ok(Symbol::new(&env, "compromised"))
+                    Symbol::try_from_val(&env, &topic) == Ok(Symbol::new(&env, "compromised"))
                 })
             })
             .expect("Expected UnitCompromised event");
-        let payload =
-            Vec::<soroban_sdk::Val>::try_from_val(&env, &compromised_event.2).unwrap();
+        let payload = Vec::<soroban_sdk::Val>::try_from_val(&env, &compromised_event.2).unwrap();
         assert_eq!(
             u64::try_from_val(&env, &payload.get(0).unwrap()).unwrap(),
             unit_id
@@ -1282,6 +1332,19 @@ mod tests {
             u64::try_from_val(&env, &payload.get(2).unwrap()).unwrap(),
             1000
         );
+
+        assert!(client.is_compromised(&unit_id));
+        assert!(inventory.is_compromised(&unit_id));
+        assert_eq!(
+            client.try_reset_compromised_status(
+                &admin,
+                &unit_id,
+                &String::from_str(&env, "Review")
+            ),
+            Err(Ok(ContractError::UnitAlreadyQuarantined)),
+        );
+        assert!(client.is_compromised(&unit_id));
+        assert!(inventory.is_compromised(&unit_id));
     }
 
     #[test]
@@ -1802,7 +1865,7 @@ mod tests {
     /// unit is Compromised → admin resets → 2 new violations → assert not Compromised again yet
     #[test]
     fn test_streak_after_recovery() {
-        let (_env, admin, oracle, client) = create_test_contract();
+        let (env, admin, oracle, client) = create_test_contract();
 
         let unit_id = 203u64;
         client.set_threshold(&admin, &unit_id, &200, &600);
@@ -1815,7 +1878,21 @@ mod tests {
         assert_eq!(client.get_consecutive_violation_streak(&unit_id), 3);
 
         // Admin resets the status
-        client.reset_compromised_status(&admin, &unit_id);
+        let reason = String::from_str(&env, "Sensor verified");
+        client.reset_compromised_status(&admin, &unit_id, &reason);
+        let reset_event = env
+            .events()
+            .all()
+            .iter()
+            .find(|(address, topics, _)| {
+                address == &client.address
+                    && topics.iter().any(|topic| {
+                        Symbol::try_from_val(&env, &topic) == Ok(Symbol::new(&env, "reset"))
+                    })
+            })
+            .expect("expected compromise reset event");
+        let payload = <(u64, Address, String)>::try_from_val(&env, &reset_event.2).unwrap();
+        assert_eq!(payload, (unit_id, admin.clone(), reason));
         assert!(
             !client.is_compromised(&unit_id),
             "Should be reset after admin intervention"
@@ -2214,7 +2291,7 @@ mod tests {
         client.propose_threshold_change(&admin, &unit_id, &200, &600);
         assert_eq!(
             client.try_propose_threshold_change(&admin, &unit_id, &100, &500),
-            Err(Ok(ContractError::PendingChangeExists))
+            Err(Ok(ContractError::ThresholdAlreadyPending))
         );
         let pending = client.get_pending_threshold_change(&unit_id).unwrap();
         assert_eq!(pending.new_min_celsius_x100, 200);

@@ -33,7 +33,7 @@
 | Function | Parameters | Returns | Auth |
 |---|---|---|---|
 | `log_reading` | `env, oracle, unit_id: u64, temperature_celsius_x100: i32` | `Result<(), ContractError>` | Registered oracle |
-| `get_readings` | `env, unit_id: u64, page: u32` | `Vec<TemperatureReading>` | Public |
+| `get_readings` | `env, unit_id: u64, page: u32, page_size: u32` | `Result<Vec<TemperatureReading>, ContractError>` | Public |
 | `get_temperature_summary` | `env, unit_id: u64` | `TemperatureSummary` | Public |
 
 ### Coordinator & Safety Controls
@@ -43,7 +43,7 @@
 | `set_coordinator` | `env, admin, coordinator: Address` | `Result<(), ContractError>` | Admin |
 | `report_excursion_to_coordinator` | `env, caller, unit_id: u64, payment_id: u64` | `Result<(), ContractError>` | Registered oracle |
 | `is_compromised` | `env, unit_id: u64` | `bool` | Public |
-| `reset_compromised_status` | `env, admin, unit_id: u64` | `Result<(), ContractError>` | Admin |
+| `reset_compromised_status` | `env, admin, unit_id: u64, reason: String` | `Result<(), ContractError>` | Admin |
 | `pause` | `env, admin` | `Result<(), ContractError>` | Admin |
 | `unpause` | `env, admin` | `Result<(), ContractError>` | Admin |
 

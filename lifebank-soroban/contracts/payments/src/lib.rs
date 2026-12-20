@@ -230,6 +230,9 @@ pub enum Error {
     /// A payment can only enter Disputed through record_dispute, which
     /// records the reason, case ID and opener and emits `PaymentDisputed`.
     DisputeRecordRequired = 530,
+    StringTooLong = 531,
+    VestingRevoked = 532,
+    NothingToRevoke = 533,
 }
 
 // ── Storage keys ───────────────────────────────────────────────────────────────
@@ -395,6 +398,10 @@ fn get_pledge_counter(env: &Env) -> u64 {
 fn set_pledge_counter(env: &Env, val: u64) {
     env.storage().instance().set(&PLEDGE_COUNTER, &val);
     extend_instance_ttl(env);
+}
+
+fn is_terminal_status(status: PaymentStatus) -> bool {
+    matches!(status, PaymentStatus::Released | PaymentStatus::Refunded | PaymentStatus::Cancelled)
 }
 
 fn store_payment(env: &Env, payment: &Payment) {
@@ -1541,7 +1548,7 @@ impl PaymentContract {
         remove_from_status_index(&env, old_status, payment_id);
         index_by_status(&env, PaymentStatus::Released, payment_id);
         update_stats_on_transition(&env, &payment, old_status, PaymentStatus::Released)?;
-        remove_from_request_index(&env, payment.request_id);
+        remove_from_request_index(&env, payment.request_id, payment.status);
 
         // Clean up confirmation flags
         clear_confirmations(&env, payment_id);
@@ -1603,7 +1610,7 @@ impl PaymentContract {
         remove_from_status_index(&env, old_status, payment_id);
         index_by_status(&env, PaymentStatus::Released, payment_id);
         update_stats_on_transition(&env, &payment, old_status, PaymentStatus::Released)?;
-        remove_from_request_index(&env, payment.request_id);
+        remove_from_request_index(&env, payment.request_id, payment.status);
 
         // Clean up confirmation flags
         clear_confirmations(&env, payment_id);
@@ -1642,7 +1649,7 @@ impl PaymentContract {
         remove_from_status_index(&env, old_status, payment_id);
         index_by_status(&env, PaymentStatus::Refunded, payment_id);
         update_stats_on_transition(&env, &payment, old_status, PaymentStatus::Refunded)?;
-        remove_from_request_index(&env, payment.request_id);
+        remove_from_request_index(&env, payment.request_id, payment.status);
         clear_confirmations(&env, payment_id);
 
         PaymentRefunded {
@@ -1741,7 +1748,7 @@ impl PaymentContract {
         remove_from_status_index(&env, old_status, payment_id);
         index_by_status(&env, status, payment_id);
         update_stats_on_transition(&env, &payment, old_status, status)?;
-        remove_from_request_index(&env, payment.request_id);
+        remove_from_request_index(&env, payment.request_id, payment.status);
 
         // Emit event on every status transition so off-chain indexers can stay
         // in sync without polling. Topics: ("payment", "status") so indexers can
@@ -1784,6 +1791,13 @@ impl PaymentContract {
             PaymentStatus::Pending | PaymentStatus::Locked => {}
             _ => return Err(Error::InvalidStatus),
         }
+        let opener = if caller == payment.payer {
+            DisputeOpener::Payer
+        } else if caller == payment.payee {
+            DisputeOpener::Payee
+        } else {
+            DisputeOpener::Admin
+        };
         let old_status = payment.status;
         payment.status = PaymentStatus::Disputed;
         payment.dispute_reason_code = Some(dispute_reason_to_code(reason));
@@ -1862,7 +1876,7 @@ impl PaymentContract {
         remove_from_status_index(&env, old_status, payment_id);
         index_by_status(&env, new_status, payment_id);
         update_stats_on_transition(&env, &payment, old_status, new_status)?;
-        remove_from_request_index(&env, payment.request_id);
+        remove_from_request_index(&env, payment.request_id, payment.status);
         clear_confirmations(&env, payment_id);
 
         // ── Emit events ───────────────────────────────────────────────────
@@ -2552,7 +2566,7 @@ impl PaymentContract {
             remove_from_status_index(&env, old_status, pid);
             index_by_status(&env, new_status, pid);
             update_stats_on_transition(&env, &payment, old_status, new_status)?;
-            remove_from_request_index(&env, payment.request_id);
+            remove_from_request_index(&env, payment.request_id, payment.status);
             clear_confirmations(&env, pid);
 
             match resolution {

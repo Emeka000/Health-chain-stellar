@@ -4,8 +4,8 @@
 /// Cross-contract coordinator for the HealthDonor workflow.
 ///
 /// Canonical workflow sequence enforced here:
-///   1. allocate_units  – Request must be Pending; reserves inventory units
-///                        through `inventory.reserve_blood`, approves the request,
+///   1. allocate_units  – Request must be Pending; approves the request and reserves
+///                        inventory units through `inventory.reserve_blood`,
 ///                        records the reservation ID on it and binds the payment
 ///                        to the workflow
 ///   2. confirm_delivery – Workflow must be Allocated and no unit compromised;
@@ -178,6 +178,10 @@ pub struct BloodRequest {
     /// Recipient blood type; every allocated unit must be able to donate to it.
     pub blood_type: BloodType,
     pub component: BloodComponent,
+    pub quantity_ml: u32,
+    pub urgency: Urgency,
+    pub created_timestamp: u64,
+    pub required_by_timestamp: u64,
     pub status: RequestStatus,
     pub assigned_units: Vec<u64>,
     pub fulfilled_quantity_ml: u32,
@@ -437,6 +441,14 @@ fn get_contract_address(env: &Env, key: &DataKey) -> Result<Address, Coordinator
         .instance()
         .get(key)
         .ok_or(CoordinatorError::NotInitialized)
+}
+
+fn workflow_links_unit(env: &Env, request_id: u64, payment_id: u64, unit_id: u64) -> bool {
+    load_workflow(env, request_id).is_some_and(|workflow| {
+        workflow.payment_id == payment_id
+            && !is_terminal(workflow.status)
+            && workflow.unit_ids.contains(unit_id)
+    })
 }
 
 fn is_terminal(status: WorkflowStatus) -> bool {
@@ -927,12 +939,10 @@ impl CoordinatorContract {
     /// must cover the request's outstanding `quantity_ml` (partial allocations
     /// are rejected).
     ///
-    /// The units are reserved through `inventory.reserve_blood`, so a
-    /// `Reservation` record with an expiry is created (and the registry synced
-    /// when configured); the owning blood bank must authorize the call. The
-    /// request is then approved and the reservation ID recorded on it via
-    /// `requests.set_reservation_id`, so cancelling the request releases the
-    /// units. Any failure aborts the whole allocation.
+    /// After approving the request, the coordinator reserves units through
+    /// `inventory.reserve_blood` with the owning bank's authorization.
+    /// Recording the reservation ID lets requests release the units on
+    /// cancellation. Any failure aborts the whole allocation.
     pub fn allocate_units(
         env: Env,
         request_id: u64,
@@ -957,7 +967,10 @@ impl CoordinatorContract {
         // Verify request is Pending
         let req_addr: Address = get_contract_address(&env, &DataKey::RequestContract)?;
         let req_client = RequestContractClient::new(&env, &req_addr);
-        let request = fetch_request(&req_client, request_id)?;
+        let request = req_client
+            .try_get_request(&request_id)
+            .map_err(|_| CoordinatorError::RequestNotFound)?
+            .map_err(|_| CoordinatorError::RequestNotFound)?;
 
         if request.status != RequestStatus::Pending {
             return Err(CoordinatorError::InvalidRequestState);
@@ -1042,6 +1055,19 @@ impl CoordinatorContract {
             return Err(CoordinatorError::InsufficientQuantity);
         }
 
+        // Inventory requires an approved request before creating a reservation.
+        // If reservation fails, the approval rolls back with the allocation.
+        let req_admin = req_client.get_admin();
+        req_client
+            .try_update_request_status(
+                &req_admin,
+                &request_id,
+                &RequestStatus::Approved,
+                &String::from_str(&env, "Units allocated by coordinator"),
+            )
+            .map_err(|_| CoordinatorError::RequestUpdateFailed)?
+            .map_err(|_| CoordinatorError::RequestUpdateFailed)?;
+
         // Reserve through inventory's reservation system (expiry, registry
         // sync, ownership and duplicate checks). The reservation lasts as long
         // as the workflow's own expiry window.
@@ -1057,18 +1083,7 @@ impl CoordinatorContract {
             .map_err(|_| CoordinatorError::InventoryUpdateFailed)?
             .map_err(|_| CoordinatorError::InventoryUpdateFailed)?;
 
-        // Approve the request and record the reservation on it, so that
-        // cancelling or rejecting the request releases the reserved units.
-        let req_admin = req_client.get_admin();
-        req_client
-            .try_update_request_status(
-                &req_admin,
-                &request_id,
-                &RequestStatus::Approved,
-                &String::from_str(&env, "Units allocated by coordinator"),
-            )
-            .map_err(|_| CoordinatorError::RequestUpdateFailed)?
-            .map_err(|_| CoordinatorError::RequestUpdateFailed)?;
+        // Record the reservation so request cancellation can release its units.
         req_client
             .try_set_reservation_id(&req_admin, &request_id, &reservation_id)
             .map_err(|_| CoordinatorError::RequestUpdateFailed)?
@@ -1131,6 +1146,7 @@ impl CoordinatorContract {
         let inv_addr: Address = get_contract_address(&env, &DataKey::InventoryContract)?;
         let inv_client = InventoryContractClient::new(&env, &inv_addr);
 
+        let coordinator = env.current_contract_address();
         for i in 0..wf.unit_ids.len() {
             let uid = wf.unit_ids.get(i).unwrap();
             // Inventory enforces Reserved → InTransit → Delivered; coordinator must not skip InTransit.
@@ -1369,6 +1385,21 @@ impl CoordinatorContract {
         load_workflow(&env, request_id).ok_or(CoordinatorError::WorkflowNotFound)
     }
 
+    /// Check the payment's existing workflow for the exact payment and unit pair.
+    pub fn is_unit_linked_to_payment(
+        env: Env,
+        unit_id: u64,
+        payment_id: u64,
+    ) -> Result<bool, CoordinatorError> {
+        bump_instance_ttl(&env);
+        let pay_addr = get_contract_address(&env, &DataKey::PaymentContract)?;
+        let payment = PaymentContractClient::new(&env, &pay_addr)
+            .try_get_payment(&payment_id)
+            .map_err(|_| CoordinatorError::PaymentNotFound)?
+            .map_err(|_| CoordinatorError::PaymentNotFound)?;
+        Ok(workflow_links_unit(&env, payment.request_id, payment_id, unit_id))
+    }
+
     /// Flag a temperature breach: transitions the linked payment from Locked → Disputed.
     ///
     /// Called by the temperature contract when a sustained excursion is detected.
@@ -1376,7 +1407,8 @@ impl CoordinatorContract {
     /// # Errors
     /// - `PaymentNotFound`     - No payment with this ID
     /// - `InvalidPaymentState` - Payment is not in Locked status
-    /// - `PaymentFlagFailed`   - Cross-contract call to payments failed
+    /// - `PaymentUnitMismatch` - Unit is outside the payment's active workflow
+    /// - `PaymentUpdateFailed` - Cross-contract call to payments failed
     pub fn flag_temperature_breach(
         env: Env,
         caller: Address,
@@ -1384,8 +1416,10 @@ impl CoordinatorContract {
         excursion_summary: ExcursionSummary,
     ) -> Result<(), CoordinatorError> {
         bump_instance_ttl(&env);
-        let caller = env.current_contract_address();
         caller.require_auth();
+        if Self::get_temperature_contract(env.clone()).as_ref() != Some(&caller) {
+            Self::require_oracle(&env, &caller)?;
+        }
 
         let pay_addr: Address = get_contract_address(&env, &DataKey::PaymentContract)?;
         let pay_client = PaymentContractClient::new(&env, &pay_addr);
@@ -1399,6 +1433,10 @@ impl CoordinatorContract {
             return Err(CoordinatorError::InvalidPaymentState);
         }
 
+        if !workflow_links_unit(&env, payment.request_id, payment_id, excursion_summary.unit_id) {
+            return Err(CoordinatorError::PaymentUnitMismatch);
+        }
+        let coordinator = env.current_contract_address();
         let case_id = String::from_str(&env, "TEMP-EXCURSION");
 
         pay_client
@@ -1406,7 +1444,7 @@ impl CoordinatorContract {
                 &payment_id,
                 &payment_client::DisputeReason::TemperatureExcursion,
                 &case_id,
-                &caller,
+                &coordinator,
             )
             .map_err(|_| CoordinatorError::PaymentUpdateFailed)?
             .map_err(|_| CoordinatorError::PaymentUpdateFailed)?;
