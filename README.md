@@ -115,3 +115,9 @@ For contract deployment, full environment variable reference, and contributor gu
 
 <!-- handsoff-issue-1842 -->
 - #1842: [lifebank/coordinator] Workflow expiry is a fixed 6 hours for every request, and isn't configurable
+
+<!-- handsoff-issue-1968 -->
+- #1968: [lifebank/payments] resolve_dispute(RefundToPayer) does not cancel the linked request, unlike process_expired_disputes
+
+<!-- handsoff-issue-1969 -->
+- #1969: [lifebank/payments] get_pledge and set_pledge_active return PaymentNotFound instead of a pledge-specific error

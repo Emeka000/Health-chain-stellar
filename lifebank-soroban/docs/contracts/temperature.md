@@ -55,6 +55,16 @@ Returns the currently active threshold for a unit, or `ThresholdNotFound` if non
 
 ---
 
+### cancel_threshold_change
+
+```rust
+pub fn cancel_threshold_change(env: Env, admin: Address, unit_id: u64) -> Result<(), ContractError>
+```
+
+Admin-only. Removes the pending proposal, emits `ThresholdChangeCancelled`, and lets the admin submit a replacement under a new timelock.
+
+---
+
 ### log_reading
 
 ```rust
@@ -78,20 +88,20 @@ Records a temperature reading. Requires a threshold to be set for the unit (`Thr
 ### get_readings
 
 ```rust
-pub fn get_readings(env: Env, unit_id: u64) -> Result<Vec<TemperatureReading>, ContractError>
+pub fn get_readings(env: Env, unit_id: u64, page: u32, page_size: u32) -> Result<Vec<TemperatureReading>, ContractError>
 ```
 
-Returns all temperature readings for a unit across all pages.
+Returns a zero-based page in recording order. The page size is capped at 100.
 
 ---
 
 ### get_violations
 
 ```rust
-pub fn get_violations(env: Env, unit_id: u64) -> Result<Vec<TemperatureReading>, ContractError>
+pub fn get_violations(env: Env, unit_id: u64, page: u32, page_size: u32) -> Result<Vec<TemperatureReading>, ContractError>
 ```
 
-Returns only the readings where `is_violation == true`.
+Returns a zero-based page of readings marked as violations. The page size is capped at 100.
 
 ---
 
@@ -101,7 +111,7 @@ Returns only the readings where `is_violation == true`.
 pub fn get_temperature_summary(env: Env, unit_id: u64) -> Result<TemperatureSummary, ContractError>
 ```
 
-Returns aggregate statistics: count, average, min, max, and violation count. Uses an `i64` accumulator to prevent overflow with large datasets. Returns `UnitNotFound` if no readings exist.
+Returns aggregate statistics: count, average, min, max, and violation count. Uses an `i64` accumulator to prevent overflow with large datasets. Returns `UnitNotFound` if no readings exist. On upgraded contracts with existing readings, call `backfill_reading_index(unit_id)` until it returns `true`. Each call indexes up to one stored page. The summary and violation queries return `ReadingIndexIncomplete` during backfill.
 
 ---
 
@@ -128,10 +138,10 @@ Returns `true` if the unit has accumulated 3 or more consecutive violations. Onc
 ### reset_compromised_status
 
 ```rust
-pub fn reset_compromised_status(env: Env, admin: Address, unit_id: u64) -> Result<(), ContractError>
+pub fn reset_compromised_status(env: Env, admin: Address, unit_id: u64, reason: String) -> Result<(), ContractError>
 ```
 
-Admin-only. Clears the compromised flag and resets the violation streak to 0.
+Admin-only. Requires a nonempty reason and emits the unit ID, admin and reason. Inventory quarantine blocks the reset.
 
 ---
 

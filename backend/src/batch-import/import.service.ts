@@ -648,7 +648,7 @@ export class ImportService {
     const lines = text.split('\n').filter((l) => l.trim());
     if (lines.length < 2) return [];
 
-    const headers = this.splitCsvLine(lines[0]).map((h) => h.trim());
+    const headers = this.splitCsvLine(lines[0] ?? '').map((h) => h.trim());
     const allowedHeaders = CSV_HEADER_ALLOWLIST[entityType];
 
     for (const header of headers) {

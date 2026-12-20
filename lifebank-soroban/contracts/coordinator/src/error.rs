@@ -55,6 +55,10 @@ pub enum CoordinatorError {
     TemperatureCheckFailed = 853,
     /// finalize_settlement was called before the hospital confirmed receipt.
     ReceiptNotConfirmed = 855,
+    PaymentNotLocked = 856,
+    PaymentNotEscrowed = 857,
+    PaymentPayerMismatch = 858,
+    PaymentUnitMismatch = 859,
 }
 
 #[cfg(test)]

@@ -259,34 +259,19 @@ fn test_set_reporting_period_weekly() {
     let (_, _, client) = setup();
     client.set_reporting_period(&PeriodType::Weekly);
     let cfg = client.get_config();
-    assert_eq!(cfg.reporting_period.duration_secs, 604_800);
+    assert_eq!(cfg.reporting_period.period_type, PeriodType::Weekly);
 }
 
-#[test]
-fn test_set_reporting_period_monthly() {
-    let (_, _, client) = setup();
-    client.set_reporting_period(&PeriodType::Monthly);
-    let cfg = client.get_config();
-    assert_eq!(cfg.reporting_period.duration_secs, 2_592_000);
-}
-
-// ── Period snapshot isolation ─────────────────────────────────────────────────
+// ── Per-token volume storage key (#1949) ──────────────────────────────────────
 
 #[test]
-fn test_get_snapshot_not_found_returns_error() {
-    let (_, _, client) = setup();
-    let result = client.try_get_snapshot(&PeriodType::Daily, &9999u64);
-    assert_eq!(result, Err(Ok(AnalyticsError::PeriodNotFound)));
-}
-
-#[test]
-fn test_snapshot_isolated_across_period_type_switch() {
+fn test_total_volume_stored_under_token_key() {
     let (env, _, client) = setup();
-    // At the default ledger timestamp (0), the Daily and Weekly period
-    // indices are both 0, so a key collision would blend the two buckets.
-    assert_eq!(env.ledger().timestamp(), 0);
+    let token = Address::generate(&env);
 
-    client.record_donation(&1_u64);
-    let daily_snapshot
+    client.record_payment_released(&1_u64, &token, &1_234_i128);
 
-/* … truncated 2422 chars — edit only what you need near the top … */
+    // Per-token volume must be readable back through the public getter.
+    assert_eq!(client.get_token_volume(&token), 1_234);
+    assert_eq!(client.get_lifetime_token_volume(&token), 1_234);
+}

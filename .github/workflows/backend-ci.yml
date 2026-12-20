@@ -1,5 +1,9 @@
 name: Backend CI
 
+# NOTE: Branch protection on `main` must require BOTH the `typecheck` job and the
+# `backend` (test) job as required status checks, so a red typecheck or test run
+# blocks merges. Configure under Settings -> Branches -> Branch protection rules.
+
 on:
   pull_request:
     paths:
@@ -19,6 +23,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  typecheck:
+    name: Backend typecheck (tsc --noEmit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies (workspaces)
+        run: npm ci
+
+      - name: Build SDK packages
+        run: npm run build:packages
+
+      - name: Type check backend
+        run: npx tsc -p backend/tsconfig.json --noEmit
+
+      - name: Check env documentation
+        run: npm run check:env-docs --workspace backend
+
   backend:
     name: Backend (tsc, lint, jest)
     runs-on: ubuntu-latest
@@ -48,6 +79,9 @@ jobs:
 
       - name: Check @Api* decorator imports
         run: npm run check:api-imports --workspace backend
+
+      - name: Check env documentation
+        run: npm run check:env-docs --workspace backend
 
       - name: Test backend
         run: npm test --workspace backend -- --ci

@@ -120,6 +120,28 @@ pub struct AnalyticsConfig {
 }
 ```
 
+### `AnalyticsConfig`
+```rust
+pub struct AnalyticsConfig {
+    pub admin: Address,
+    pub inventory_contract: Address,
+    pub requests_contract: Address,
+    pub payments_contract: Address,
+    pub reputation_contract: Address,
+    pub reporting_period: ReportingPeriod,
+    pub initialized_at: u64,
+}
+```
+
+### `ReportingPeriod`
+```rust
+pub struct ReportingPeriod {
+    pub period_type: PeriodType,
+    pub duration_secs: u64,
+    pub configured_at: u64,
+}
+```
+
 ---
 
 ## Period Index Calculation

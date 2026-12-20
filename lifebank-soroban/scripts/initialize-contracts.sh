@@ -195,6 +195,64 @@ wire_contract "inventory → requests (reservation release)" "$INVENTORY_ID" \
     set_requests_contract \
     --requests-contract-id "$REQUESTS_ID"
 
+# Inventory consults the temperature contract before reserving units, so
+# compromised stock cannot be reserved.
+wire_contract "inventory → temperature (cold-chain checks)" "$INVENTORY_ID" \
+    set_temperature_contract \
+    --temperature-contract "$TEMPERATURE_ID"
+
+# Inventory resolves blood-type/component metadata through the registry
+# (identity) contract.
+wire_contract "inventory → registry (blood-type metadata)" "$INVENTORY_ID" \
+    set_registry_contract \
+    --registry-contract "$IDENTITY_ID"
+
+# Temperature reports excursions against the inventory it monitors.
+wire_contract "temperature → inventory (excursion reporting)" "$TEMPERATURE_ID" \
+    set_inventory_contract \
+    --inventory-contract "$INVENTORY_ID"
+
+# Requests settles payments through the payments contract. NOTE: this setter
+# takes no --admin argument; authorization is derived from the stored admin.
+wire_contract "requests → payments (settlement)" "$REQUESTS_ID" \
+    set_payments_contract \
+    --payments-contract "$PAYMENTS_ID"
+
+# Requests delegates fulfillment/settlement to the coordinator. This link is
+# CRITICAL (see docs/authority-model.md): without it requests cannot hand off
+# to the coordinator.
+wire_contract "requests → coordinator (fulfillment handoff)" "$REQUESTS_ID" \
+    set_coordinator_contract \
+    --coordinator-contract "$COORDINATOR_ID"
+
+echo "📦 Phase 6: Bank authorization..."
+echo ""
+
+# Helper function to authorize a bank on a contract (non-admin setter).
+authorize_bank_on() {
+    local description=$1
+    local contract_id=$2
+    local bank_address=$3
+
+    echo "Authorizing bank on $description..."
+    stellar contract invoke \
+        --id "$contract_id" \
+        --source "$IDENTITY" \
+        --network "$NETWORK" \
+        $RPC_FLAG \
+        -- authorize_bank \
+        --bank "$bank_address"
+    echo "  ✅ bank authorized on $description"
+    echo ""
+}
+
+# The admin identity is also the initial bank operator; authorize it on the
+# contracts that gate bank-only operations.
+authorize_bank_on "inventory" "$INVENTORY_ID" "$ADMIN_ADDRESS"
+authorize_bank_on "requests" "$REQUESTS_ID" "$ADMIN_ADDRESS"
+authorize_bank_on "payments" "$PAYMENTS_ID" "$ADMIN_ADDRESS"
+authorize_bank_on "temperature" "$TEMPERATURE_ID" "$ADMIN_ADDRESS"
+
 echo ""
 echo "✅ Contract initialization complete!"
 echo ""

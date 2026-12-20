@@ -11,11 +11,26 @@ impl MockRequestContract {
         100
     }
 
-    pub fn get_request(_env: Env, request_id: u64) -> RequestStatus {
-        if request_id == 55 {
-            RequestStatus::Rejected
-        } else {
-            RequestStatus::InProgress
+    pub fn get_request(env: Env, request_id: u64) -> request_client::BloodRequest {
+        request_client::BloodRequest {
+            id: request_id,
+            hospital_id: env.current_contract_address(),
+            blood_type: request_client::BloodType::APositive,
+            component: request_client::BloodComponent::WholeBlood,
+            quantity_ml: 450,
+            urgency: request_client::Urgency::Urgent,
+            created_timestamp: 1_000,
+            required_by_timestamp: 1_600,
+            status: if request_id == 55 {
+                RequestStatus::Rejected
+            } else {
+                RequestStatus::InProgress
+            },
+            assigned_units: soroban_sdk::Vec::new(&env),
+            fulfilled_quantity_ml: 0,
+            reservation_id: None,
+            fulfilled_by: None,
+            history_len: 1,
         }
     }
 }
@@ -245,6 +260,65 @@ fn test_record_compliance_attestation_updates_delivery_counter() {
     client.record_compliance_attestation(&admin, &delivery_id, &compliance_hash, &true);
 
     assert_eq!(client.get_delivery_counter(), 100);
+}
+
+#[test]
+fn test_record_compliance_attestation_for_real_fulfilled_request() {
+    use request_contract::{
+        BloodComponent, BloodType, RequestContract, RequestContractClient as RequestsClient,
+        RequestStatus as RequestsStatus, Urgency,
+    };
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let hospital = Address::generate(&env);
+    let inventory_contract = Address::generate(&env);
+    let requests_id = env.register(RequestContract, ());
+    let requests = RequestsClient::new(&env, &requests_id);
+    requests.initialize(&admin, &inventory_contract);
+    requests.authorize_hospital(&hospital);
+
+    let request_id = requests.create_request(
+        &hospital,
+        &BloodType::APositive,
+        &BloodComponent::WholeBlood,
+        &450u32,
+        &Urgency::Urgent,
+        &1_600u64,
+    );
+    requests.update_request_status(
+        &admin,
+        &request_id,
+        &RequestsStatus::Approved,
+        &soroban_sdk::String::from_str(&env, "Approved"),
+    );
+    requests.update_request_status(
+        &admin,
+        &request_id,
+        &RequestsStatus::InProgress,
+        &soroban_sdk::String::from_str(&env, "Dispatched"),
+    );
+    requests.update_request_status(
+        &admin,
+        &request_id,
+        &RequestsStatus::Fulfilled,
+        &soroban_sdk::String::from_str(&env, "Delivered"),
+    );
+
+    let delivery_id = env.register(DeliveryContract, ());
+    let delivery = DeliveryContractClient::new(&env, &delivery_id);
+    delivery.initialize(&admin, &requests_id);
+
+    let compliance_hash = Bytes::from_slice(&env, b"delivery-compliant");
+    delivery.record_compliance_attestation(&admin, &request_id, &compliance_hash, &true);
+
+    assert_eq!(
+        delivery.get_compliance_attestation(&request_id),
+        (compliance_hash, true)
+    );
+    assert_eq!(delivery.get_delivery_counter(), request_id);
 }
 
 /// #1833: `record_compliance_attestation` must only attest requests that are

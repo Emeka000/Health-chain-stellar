@@ -31,7 +31,7 @@ not a patient record registry. There is no `patient-registry` contract.
 - [ ] Add `HealthRecordModule` and wire into `AppModule`
 - [ ] Create database entities: `HealthRecordReferenceEntity`, `HealthRecordAclEntity`, `HealthRecordAccessLogEntity`
 - [ ] Write database migration for health record tables
-- [ ] Write property-based and integration tests (see spec tasks 2.2, 3.2, 5.2, 5.3, 6.2, 6.3)
+- [x] Write property-based and integration tests (see spec tasks 2.2, 3.2, 5.2, 5.3, 6.2, 6.3)
 
 ### Documentation
 

@@ -4,6 +4,13 @@ import { validateSync, ValidationError } from 'class-validator';
 import { EnvironmentVariables } from './env.schema';
 
 /**
+ * Keys read through ConfigService that are intentionally not documented in
+ * backend/.env.example (e.g. framework-internal or derived values).
+ * Keep this list empty unless there is a strong reason.
+ */
+export const UNDOCUMENTED_ENV_KEYS_ALLOWLIST: readonly string[] = [];
+
+/**
  * Formats a single ValidationError (including nested) into human-readable lines.
  */
 function formatError(error: ValidationError, prefix = ''): string[] {
@@ -72,4 +79,64 @@ export function validateEnv(
   }
 
   return validated;
+}
+
+/**
+ * Extracts every environment key read via `configService.get(...)` /
+ * `configService.getOrThrow(...)` from the given source files.
+ *
+ * Matches both `configService.get('KEY')` and generic forms such as
+ * `configService.get<string>('KEY')` or `configService.getOrThrow<number>("KEY")`.
+ */
+export function extractConfigServiceKeys(sources: string[]): string[] {
+  const pattern =
+    /configService\s*\.\s*(?:get|getOrThrow)\s*(?:<[^>]*>)?\s*\(\s*['"]([A-Z][A-Z0-9_]*)['"]/g;
+  const keys = new Set<string>();
+
+  for (const source of sources) {
+    let match: RegExpExecArray | null;
+    pattern.lastIndex = 0;
+    while ((match = pattern.exec(source)) !== null) {
+      keys.add(match[1]);
+    }
+  }
+
+  return Array.from(keys).sort();
+}
+
+/**
+ * Extracts every documented key from the contents of a `.env.example` file.
+ * A documented key is any line of the form `KEY=...` (optionally prefixed
+ * with `export ` or commented-out with `# `).
+ */
+export function extractDocumentedEnvKeys(envExample: string): string[] {
+  const keys = new Set<string>();
+
+  for (const rawLine of envExample.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const match = /^(?:#\s*)?(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/.exec(line);
+    if (match) {
+      keys.add(match[1]);
+    }
+  }
+
+  return Array.from(keys).sort();
+}
+
+/**
+ * Returns the keys that are read through ConfigService but not documented in
+ * `.env.example` (excluding the allowlist).
+ */
+export function findUndocumentedEnvKeys(
+  sources: string[],
+  envExample: string,
+  allowlist: readonly string[] = UNDOCUMENTED_ENV_KEYS_ALLOWLIST,
+): string[] {
+  const read = extractConfigServiceKeys(sources);
+  const documented = new Set(extractDocumentedEnvKeys(envExample));
+  const allowed = new Set(allowlist);
+
+  return read.filter((key) => !documented.has(key) && !allowed.has(key));
 }

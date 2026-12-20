@@ -248,57 +248,237 @@ impl AnalyticsContract {
                 duration_secs: DAILY_SECS,
                 configured_at: now,
             },
-            initialized_at: now,
         };
 
         env.storage().instance().set(&DataKey::Config, &config);
         extend_instance_ttl(&env);
 
+        env.storage().persistent().set(&DataKey::TotalDonations, &0u64);
+        env.storage().persistent().set(&DataKey::TotalRequests, &0u64);
+        env.storage().persistent().set(&DataKey::TotalDeliveries, &0u64);
+        env.storage()
+            .persistent()
+            .set(&DataKey::TotalPaymentsReleased, &0u64);
+
         AnalyticsInitialized { admin }.publish(&env);
         Ok(())
     }
 
-    /// Record a released payment.
-    ///
-    /// `token` identifies the asset the payment was made in. Volume is tracked
-    /// per token so amounts with different decimals (e.g. USDC 7 decimals vs
-    /// XLM stroops) are never summed into a single meaningless total.
-    pub fn record_payment_released(
+    /// Record a donation event.
+    pub fn record_donation(
         env: Env,
-        token: Address,
-        amount: i128,
-    ) -> Result<(), AnalyticsError> {
-        let cfg = require_authorized_caller(&env, &cfg_payments(&env)?)?;
+        donation_id: u64,
+        caller: Address,
+    ) -> Result<u64, AnalyticsError> {
+        let cfg = require_authorized_caller(&env, &caller)?;
+        let key = DataKey::RecordedDonation(donation_id);
+        if is_recorded(&env, &key) {
+            return Ok(get_counter_u64(&env, &DataKey::TotalDonations));
+        }
+        mark_recorded(&env, &key);
+
+        let total = get_counter_u64(&env, &DataKey::TotalDonations) + 1;
+        set_counter_u64(&env, &DataKey::TotalDonations, total);
+
         let now = env.ledger().timestamp();
-
-        let total_payments_released = get_counter_u64(&env, &DataKey::TotalPaymentsReleased) + 1;
-        set_counter_u64(&env, &DataKey::TotalPaymentsReleased, total_payments_released);
-
-        let total_volume = get_counter_i128(&env, &DataKey::TotalVolume(token.clone())) + amount;
-        set_counter_i128(&env, &DataKey::TotalVolume(token.clone()), total_volume);
+        set_last_updated(&env, now);
 
         let period_type = cfg.reporting_period.period_type;
         let period_index = current_period_index(&env, cfg.reporting_period.duration_secs);
-        let mut snapshot = load_snapshot(&env, period_type, period_index);
-        snapshot.total_payments_released += 1;
-        snapshot.total_volume += amount;
-        snapshot.last_updated = now;
-        save_snapshot(&env, period_type, &snapshot);
+        let mut snap = load_snapshot(&env, period_type, period_index);
+        snap.total_donations += 1;
+        snap.last_updated = now;
+        save_snapshot(&env, period_type, &snap);
 
+        DonationRecorded {
+            total_donations: total,
+        }
+        .publish(&env);
+        Ok(total)
+    }
+
+    /// Record a request event.
+    pub fn record_request(
+        env: Env,
+        request_id: u64,
+        caller: Address,
+    ) -> Result<u64, AnalyticsError> {
+        let cfg = require_authorized_caller(&env, &caller)?;
+        let key = DataKey::RecordedRequest(request_id);
+        if is_recorded(&env, &key) {
+            return Ok(get_counter_u64(&env, &DataKey::TotalRequests));
+        }
+        mark_recorded(&env, &key);
+
+        let total = get_counter_u64(&env, &DataKey::TotalRequests) + 1;
+        set_counter_u64(&env, &DataKey::TotalRequests, total);
+
+        let now = env.ledger().timestamp();
         set_last_updated(&env, now);
+
+        let period_type = cfg.reporting_period.period_type;
+        let period_index = current_period_index(&env, cfg.reporting_period.duration_secs);
+        let mut snap = load_snapshot(&env, period_type, period_index);
+        snap.total_requests += 1;
+        snap.last_updated = now;
+        save_snapshot(&env, period_type, &snap);
+
+        RequestRecorded {
+            total_requests: total,
+        }
+        .publish(&env);
+        Ok(total)
+    }
+
+    /// Record a delivery event.
+    pub fn record_delivery(
+        env: Env,
+        delivery_id: u64,
+        caller: Address,
+    ) -> Result<u64, AnalyticsError> {
+        let cfg = require_authorized_caller(&env, &caller)?;
+        let key = DataKey::RecordedDelivery(delivery_id);
+        if is_recorded(&env, &key) {
+            return Ok(get_counter_u64(&env, &DataKey::TotalDeliveries));
+        }
+        mark_recorded(&env, &key);
+
+        let total = get_counter_u64(&env, &DataKey::TotalDeliveries) + 1;
+        set_counter_u64(&env, &DataKey::TotalDeliveries, total);
+
+        let now = env.ledger().timestamp();
+        set_last_updated(&env, now);
+
+        let period_type = cfg.reporting_period.period_type;
+        let period_index = current_period_index(&env, cfg.reporting_period.duration_secs);
+        let mut snap = load_snapshot(&env, period_type, period_index);
+        snap.total_deliveries += 1;
+        snap.last_updated = now;
+        save_snapshot(&env, period_type, &snap);
+
+        DeliveryRecorded {
+            total_deliveries: total,
+        }
+        .publish(&env);
+        Ok(total)
+    }
+
+    /// Record a payment release event.
+    pub fn record_payment_release(
+        env: Env,
+        payment_id: u64,
+        token: Address,
+        amount: i128,
+        caller: Address,
+    ) -> Result<u64, AnalyticsError> {
+        let cfg = require_authorized_caller(&env, &caller)?;
+        let key = DataKey::RecordedPayment(payment_id);
+        if is_recorded(&env, &key) {
+            return Ok(get_counter_u64(&env, &DataKey::TotalPaymentsReleased));
+        }
+        mark_recorded(&env, &key);
+
+        let total = get_counter_u64(&env, &DataKey::TotalPaymentsReleased) + 1;
+        set_counter_u64(&env, &DataKey::TotalPaymentsReleased, total);
+
+        let volume_key = DataKey::TotalVolume(token.clone());
+        let total_volume = get_counter_i128(&env, &volume_key) + amount;
+        set_counter_i128(&env, &volume_key, total_volume);
+
+        let now = env.ledger().timestamp();
+        set_last_updated(&env, now);
+
+        let period_type = cfg.reporting_period.period_type;
+        let period_index = current_period_index(&env, cfg.reporting_period.duration_secs);
+        let mut snap = load_snapshot(&env, period_type, period_index);
+        snap.total_payments_released += 1;
+        snap.total_volume += amount;
+        snap.last_updated = now;
+        save_snapshot(&env, period_type, &snap);
 
         PaymentReleaseRecorded {
             token,
             amount,
-            total_payments_released,
+            total_payments_released: total,
             total_volume,
         }
         .publish(&env);
+        Ok(total)
+    }
 
+    /// Read the lifetime total volume for a given token.
+    pub fn get_total_volume(env: Env, token: Address) -> i128 {
+        get_counter_i128(&env, &DataKey::TotalVolume(token))
+    }
+
+    /// Read the lifetime total donations.
+    pub fn get_total_donations(env: Env) -> u64 {
+        get_counter_u64(&env, &DataKey::TotalDonations)
+    }
+
+    /// Read the lifetime total requests.
+    pub fn get_total_requests(env: Env) -> u64 {
+        get_counter_u64(&env, &DataKey::TotalRequests)
+    }
+
+    /// Read the lifetime total deliveries.
+    pub fn get_total_deliveries(env: Env) -> u64 {
+        get_counter_u64(&env, &DataKey::TotalDeliveries)
+    }
+
+    /// Read the lifetime total payments released.
+    pub fn get_total_payments_released(env: Env) -> u64 {
+        get_counter_u64(&env, &DataKey::TotalPaymentsReleased)
+    }
+
+    /// Read the timestamp of the last metric write.
+    pub fn get_last_updated(env: Env) -> u64 {
+        get_last_updated(&env)
+    }
+
+    /// Read the snapshot for the current reporting period.
+    pub fn get_current_snapshot(env: Env) -> Result<MetricsSnapshot, AnalyticsError> {
+        let cfg = require_initialized(&env)?;
+        let period_type = cfg.reporting_period.period_type;
+        let period_index = current_period_index(&env, cfg.reporting_period.duration_secs);
+        Ok(load_snapshot(&env, period_type, period_index))
+    }
+
+    /// Read the snapshot for a specific period type and index.
+    pub fn get_snapshot(
+        env: Env,
+        period_type: PeriodType,
+        period_index: u64,
+    ) -> MetricsSnapshot {
+        load_snapshot(&env, period_type, period_index)
+    }
+
+    /// Update the reporting period configuration (admin only).
+    pub fn set_reporting_period(
+        env: Env,
+        period_type: PeriodType,
+        duration_secs: u64,
+    ) -> Result<(), AnalyticsError> {
+        let mut cfg = require_admin(&env)?;
+        let now = env.ledger().timestamp();
+        cfg.reporting_period = ReportingPeriod {
+            period_type,
+            duration_secs,
+            configured_at: now,
+        };
+        env.storage().instance().set(&DataKey::Config, &cfg);
+        extend_instance_ttl(&env);
+
+        ReportingPeriodUpdated {
+            period_type,
+            duration_secs,
+        }
+        .publish(&env);
         Ok(())
     }
-}
 
-fn cfg_payments(env: &Env) -> Result<Address, AnalyticsError> {
-    Ok(require_initialized(env)?.payments_contract)
+    /// Return the contract version.
+    pub fn version(_env: Env) -> u32 {
+        CONTRACT_VERSION
+    }
 }

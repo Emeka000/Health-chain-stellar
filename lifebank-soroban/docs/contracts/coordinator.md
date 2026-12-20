@@ -9,8 +9,8 @@ The coordinator is the integration hub. It holds references to the requests, inv
 
 The coordinator authorizes every cross-contract call as itself (a direct
 sub-call satisfies `require_auth` for the invoking contract), so a workflow
-step only needs the coordinator admin's signature and `expire_workflow` needs
-none. For that to work:
+step only needs the coordinator admin's signature and `expire_workflow` /
+`finalize_settlement` need none. For that to work:
 
 - the coordinator must be the payments contract's admin;
 - inventory must trust it: `inventory.set_coordinator_contract(admin, coordinator)`;
@@ -25,6 +25,7 @@ The coordinator drives the request lifecycle through
 | `confirm_delivery` | `Approved → InProgress` |
 | `settle_payment` | `→ Fulfilled` |
 | `rollback` / `expire_workflow` | `→ Cancelled` (skipped if already closed) |
+| `finalize_settlement` | none (payment state only) |
 
 ## Workflow sequence
 
@@ -43,35 +44,89 @@ The coordinator drives the request lifecycle through
 
 ## State machine
 
-```
-                    ┌─────────┐
-                    │ Pending │  (implicit — no WorkflowRecord yet)
-                    └────┬────┘
-                         │ allocate_units()
-                         ▼
-                   ┌───────────┐
-                   │ Allocated │
-                   └─────┬─────┘
-                         │ confirm_delivery()
-                         ▼
-                   ┌───────────┐
-                   │ Delivered │
-                   └─────┬─────┘
-                         │ settle_payment()
-                         ├──────────────────────────────┐
-                         │ payment Released             │ escrow still Locked
-                         │                              ▼ (hospital has not
-                         │                    ┌─────────────────┐ confirmed receipt)
-                         │                    │ AwaitingReceipt │
-                         │                    └────────┬────────┘
-                         │                             │ finalize_settlement()
-                         ▼                             ▼ (payment Released)
-                    ┌─────────┐◄───────────────────────┘
-                    │ Settled │  (terminal)
-                    └─────────┘
+The coordinator is **not** a single atomic sequence. Each step is its own
+transaction with its own signer, and the workflow can sit in an intermediate
+state (notably `AwaitingReceipt`) until a second party acts. The states below
+match `WorkflowStatus` in `lifebank-soroban/contracts/coordinator/src/types.rs`.
 
-  Allocated / AwaitingReceipt ──► rollback() / expire_workflow() ──► RolledBack (terminal)
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: no WorkflowRecord yet
+
+    Pending --> Allocated: allocate_units()\n[admin]
+    Pending --> RolledBack: allocate_units() fails\n(no record written)
+
+    Allocated --> Delivered: confirm_delivery()\n[admin]
+    Allocated --> Allocated: confirm_delivery()\n[admin] — UnitCompromised\n(no state change)
+    Allocated --> RolledBack: rollback() [admin]\nor expire_workflow() [permissionless, after expires_at]
+
+    Delivered --> Settled: settle_payment() [admin]\npayment already Released
+    Delivered --> AwaitingReceipt: settle_payment() [admin]\nescrow still Locked (hospital\nhas not called confirm_receipt)
+
+    AwaitingReceipt --> Settled: finalize_settlement()\n[permissionless] — payment Released
+    AwaitingReceipt --> RolledBack: finalize_settlement() [permissionless]\n— payment Refunded/Cancelled
+    AwaitingReceipt --> RolledBack: rollback() [admin]\nor expire_workflow() [permissionless, after expires_at]
+
+    Settled --> [*]
+    RolledBack --> [*]
 ```
+
+### Transition table
+
+| From | To | Entrypoint | Required signer | Cross-contract effects |
+|---|---|---|---|---|
+| — (no record) | `Allocated` | `allocate_units` | coordinator admin | `requests.update_status_by_contract` (`Pending → Approved`), `requests.set_reservation_id`, `inventory.reserve_blood` per unit (owning bank authorizes) |
+| `Allocated` | `Delivered` | `confirm_delivery` | coordinator admin | `inventory.mark_in_transit` then `inventory.mark_delivered` per unit; temperature `is_compromised` check if configured |
+| `Delivered` | `Settled` | `settle_payment` | coordinator admin | `payments.release_escrow` / `update_status`; `requests.update_status_by_contract` (`→ Fulfilled`) |
+| `Delivered` | `AwaitingReceipt` | `settle_payment` | coordinator admin | `payments.release_escrow` records only the coordinator's half; `requests.update_status_by_contract` (`→ Fulfilled`); fresh 48 h `expires_at` |
+| `AwaitingReceipt` | `Settled` | `finalize_settlement` | none (permissionless) | reads payment state only; no cross-contract writes |
+| `AwaitingReceipt` | `RolledBack` | `finalize_settlement` | none (permissionless) | reads payment state only (payment already `Refunded`/`Cancelled`) |
+| `Allocated` | `RolledBack` | `rollback` | coordinator admin | `inventory.release_reservation` (units back to `Available`), `payments.update_status` (`Locked → Refunded`), `requests.update_status_by_contract` (`→ Cancelled`) |
+| `AwaitingReceipt` | `RolledBack` | `rollback` | coordinator admin | `payments.update_status` (`Locked → Refunded`); delivered units left as-is; `requests.update_status_by_contract` (`→ Cancelled`) |
+| `Allocated` | `RolledBack` | `expire_workflow` | none (permissionless, `timestamp >= expires_at`) | same unwinding as `rollback` |
+| `AwaitingReceipt` | `RolledBack` | `expire_workflow` | none (permissionless, `timestamp >= expires_at`) | same unwinding as `rollback` |
+
+### Two-party escrow release
+
+For escrow-backed payments the release is deliberately split across two
+transactions and two parties:
+
+1. `settle_payment` (coordinator admin) calls `payments.release_escrow`. The
+   escrow records the coordinator's half and stays `Locked`; the workflow moves
+   to `AwaitingReceipt` with a fresh 48 h `expires_at`.
+2. The hospital calls `payments.confirm_receipt`, which completes the release
+   and moves the payment to `Released`.
+3. `finalize_settlement` (permissionless) observes `Released` and moves the
+   workflow to `Settled`. If the payment instead ended `Refunded`/`Cancelled`,
+   the workflow moves to `RolledBack`.
+
+`finalize_settlement` returns `ReceiptNotConfirmed` while the payment is still
+`Locked`.
+
+### Expiry and failure paths
+
+- `expire_workflow` is permissionless and only valid from `Allocated` or
+  `AwaitingReceipt` once `ledger.timestamp() >= expires_at`; it returns
+  `WorkflowNotExpired` otherwise.
+- `rollback` is admin-only and valid from `Allocated` or `AwaitingReceipt`; it
+  returns `CannotRollbackSettled` if the escrow has already been `Released`.
+- A temperature breach detected during `confirm_delivery` leaves the workflow in
+  `Allocated` (`UnitCompromised`), so it can still be rolled back or expired.
+- `flag_temperature_breach` (temperature contract / oracle) records a dispute on
+  a `Locked` payment via `payments.record_dispute(TemperatureExcursion)`; it
+  does not itself change the workflow state.
+
+### Known gaps
+
+- `Delivered` has no expiry: a workflow that reaches `Delivered` and is never
+  settled cannot be expired or rolled back, and blocks the request.
+- `rollback` from `AwaitingReceipt` leaves delivered units in `Delivered` state
+  while cancelling the request.
+- `Pending` is implicit (no `WorkflowRecord` exists until `allocate_units`
+  succeeds), so a failed allocation leaves no audit trail in the coordinator.
+- `expire_workflow` does not cover `Delivered`; see the open issues tracking
+  workflow expiry coverage.
+=======
 
 ## Public functions
 
@@ -209,7 +264,8 @@ Admin-only. Sets the temperature contract consulted by `confirm_delivery` and
 pub fn rollback(env: Env, request_id: u64) -> Result<(), CoordinatorError>
 ```
 
-Admin-only. Reverses an `Allocated` or `AwaitingReceipt` workflow.
+Admin-only. Reverses an `Allocated` or `AwaitingReceipt` workflow. Blocked by
+both `pause()` and `emergency_halt()`.
 
 - `Allocated`: releases the inventory reservation, returning the units to `Available`.
 - `AwaitingReceipt`: delivered units are left as they are; returns
@@ -261,7 +317,7 @@ pub fn unpause(env: Env, admin: Address) -> Result<(), CoordinatorError>
 pub fn is_paused(env: Env) -> bool
 ```
 
-Admin-only circuit breaker. Blocks `allocate_units`, `confirm_delivery`, `settle_payment`, and `rollback`.
+Admin-only circuit breaker. Blocks `allocate_units`, `confirm_delivery`, `settle_payment`, and `rollback`. `expire_workflow` and `finalize_settlement` are permissionless and are not gated by `pause()`.
 
 ---
 
@@ -406,3 +462,7 @@ bookkeeping payment to `Released`/`Refunded` via `update_status`. The payments
 admin stays a human or governance key and keeps `resolve_dispute`, the token
 allowlist, dispute timeouts, `process_expired_disputes`, vesting, `pause` and
 `upgrade`.
+
+Note: the "Deployment wiring" section above still says the coordinator must be
+the payments admin; the `set_coordinator` registration described here is the
+authoritative model.

@@ -208,10 +208,39 @@ fix(contract): prevent reentrancy in escrow withdrawal
 docs: add API endpoint documentation
 ```
 
+### Before You Open a PR
+
+Run these checks locally before pushing. They mirror the required CI workflows, so a green local run means a green PR.
+
+```bash
+# Contracts: compile every crate and test target
+cd lifebank-soroban && cargo check --workspace --all-targets
+
+# Backend: type check and unit tests
+cd backend && npx tsc --noEmit
+cd backend && npm run test
+
+# Contracts: full test suite
+cd lifebank-soroban && cargo test --workspace
+
+# Frontend: type check
+cd frontend/health-chain && npx tsc --noEmit
+```
+
+**Required status checks.** The **Contracts** and **Backend** CI workflows are required status checks on `main`. A PR must not be merged while either workflow is red or pending — even if the change looks unrelated to the failing job. If a required check is already failing on `main`, fix it in your PR or link the tracking issue before merging.
+
+**Soroban reminders:**
+
+- Soroban caps contract function names at **32 characters**. Longer names fail to build or deploy — keep exported function names short and check the length when adding new entry points.
+- `#[contracttype]` mirror structs are duplicated across contracts. When you change a struct in one contract, update every mirror copy so the serialized layouts stay in sync.
+- **Never commit placeholder or truncated files.** Do not commit files containing `PLACEHOLDER` or truncation markers such as `… truncated N chars …`. If a tool or editor produced a partial file, restore the full content before committing.
+
 ### PR Checklist
 
 Before opening a PR, ensure:
 
+- [ ] Required CI workflows (**Contracts** and **Backend**) are green
+- [ ] Workspace-wide contract check passes: `cd lifebank-soroban && cargo check --workspace --all-targets`
 - [ ] Tests pass:
   - Backend: `cd backend && npm run test`
   - Lifebank contracts: `cd lifebank-soroban && cargo test --workspace`
@@ -219,7 +248,12 @@ Before opening a PR, ensure:
 - [ ] Linting passes (check-only, no rewrites):
   - Backend: `cd backend && npm run lint:check`
   - Contracts: `cd lifebank-soroban && cargo clippy --all-targets --all-features`
-- [ ] Frontend type checking: `cd frontend/health-chain && npx tsc --noEmit`
+- [ ] Type checking passes:
+  - Backend: `cd backend && npx tsc --noEmit`
+  - Frontend: `cd frontend/health-chain && npx tsc --noEmit`
+- [ ] New Soroban function names are 32 characters or fewer
+- [ ] `#[contracttype]` mirror structs are in sync across contracts
+- [ ] No placeholder or truncated files committed (no `PLACEHOLDER`, no `… truncated N chars …`)
 - [ ] New features have accompanying tests
 - [ ] Database schema changes include migration files (see [Writing a Migration](backend/MIGRATION_POLICY.md#writing-a-migration))
 - [ ] Commit messages follow the conventional format

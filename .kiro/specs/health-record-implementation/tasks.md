@@ -19,7 +19,7 @@ This implementation plan breaks down the health record system into discrete codi
     - Implement HealthRecordAccessLogEntity for audit trail
     - _Requirements: 2.1, 2.4, 3.2, 4.5_
 
-  - [ ]* 2.2 Write property test for data model integrity
+  - [x]* 2.2 Write property test for data model integrity
     - **Property 8: Round-Trip Record Integrity**
     - **Validates: Requirements 7.5**
 
@@ -35,7 +35,7 @@ This implementation plan breaks down the health record system into discrete codi
     - Implement hash validation functionality
     - _Requirements: 5.2, 5.4_
 
-  - [ ]* 3.2 Write property test for privacy-preserving storage
+  - [x]* 3.2 Write property test for privacy-preserving storage
     - **Property 1: Privacy-Preserving Storage**
     - **Validates: Requirements 2.1, 2.2, 2.4, 5.1, 5.2**
 
@@ -60,11 +60,11 @@ This implementation plan breaks down the health record system into discrete codi
     - Implement listAuthorizedProviders functionality
     - _Requirements: 3.1, 3.2, 3.5_
 
-  - [ ]* 5.2 Write property test for access control verification
+  - [x]* 5.2 Write property test for access control verification
     - **Property 3: Access Control Verification**
     - **Validates: Requirements 3.1, 3.2**
 
-  - [ ]* 5.3 Write property test for unauthorized access denial
+  - [x]* 5.3 Write property test for unauthorized access denial
     - **Property 4: Unauthorized Access Denial**
     - **Validates: Requirements 3.3, 4.2**
 
@@ -84,11 +84,11 @@ This implementation plan breaks down the health record system into discrete codi
     - Implement verifyAccess method
     - _Requirements: 2.1, 2.3, 4.1_
 
-  - [ ]* 6.2 Write property test for input validation and authorization
+  - [x]* 6.2 Write property test for input validation and authorization
     - **Property 2: Input Validation and Authorization**
     - **Validates: Requirements 2.3**
 
-  - [ ]* 6.3 Write property test for authorized record retrieval
+  - [x]* 6.3 Write property test for authorized record retrieval
     - **Property 5: Authorized Record Retrieval**
     - **Validates: Requirements 4.1, 4.4**
 
@@ -128,7 +128,7 @@ This implementation plan breaks down the health record system into discrete codi
     - Add validation decorators and constraints
     - _Requirements: 6.1_
 
-  - [ ]* 9.3 Write integration tests for HTTP endpoints
+  - [x]* 9.3 Write integration tests for HTTP endpoints
     - Test complete request/response cycles
     - Test authentication integration
     - Test error response formats
@@ -196,7 +196,7 @@ This implementation plan breaks down the health record system into discrete codi
     - _Requirements: 8.1, 8.2, 8.4, 8.5_
 
 - [ ] 14. Final integration and testing
-  - [ ]* 14.1 Write end-to-end integration tests
+  - [x]* 14.1 Write end-to-end integration tests
     - Test complete workflows from API to blockchain
     - Test cross-service interactions
     - Test performance under load
