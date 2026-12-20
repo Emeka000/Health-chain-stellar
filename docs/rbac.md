@@ -96,6 +96,24 @@
 > permissions returns `403` for all users. Tracked in
 > [#1548](https://github.com/Emeka000/Health-chain-stellar/issues/1548).
 
+### Health Records (Issue #2047)
+
+| Permission enum | Wire value | What it allows | admin | hospital | donor | rider | vendor |
+|-----------------|------------|----------------|:-----:|:--------:|:-----:|:-----:|:------:|
+| `CREATE_HEALTH_RECORD` | `create:health-record` | Create a health record for a patient | ✓ | ✓ | — | — | — |
+| `VIEW_HEALTH_RECORD` | `view:health-record` | Read a patient's health records (patient or granted provider) | ✓ | ✓ | — | — | — |
+| `MANAGE_HEALTH_RECORD_ACCESS` | `manage:health-record-access` | Grant / revoke a provider's access to a patient's records | ✓ | ✓ | — | — | — |
+
+> **Notes:**
+> - `POST /health-records` requires `CREATE_HEALTH_RECORD`.
+> - `GET /health-records/:patientId` requires `VIEW_HEALTH_RECORD` **and** passes the
+>   `AccessControlService` check: the caller must be the patient themselves or a provider
+>   who has been explicitly granted access.
+> - `POST /health-records/:patientId/access/:providerId` and
+>   `DELETE /health-records/:patientId/access/:providerId` require
+>   `MANAGE_HEALTH_RECORD_ACCESS` and are restricted to the patient (or an admin).
+> - Grants are seeded in the RBAC migration added alongside the health-records module.
+
 ### Dispatch
 
 | Permission enum | Wire value | What it allows | admin | hospital | donor | rider | vendor |
