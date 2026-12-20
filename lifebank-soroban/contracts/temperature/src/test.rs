@@ -131,10 +131,7 @@ fn second_proposal_rejected_while_pending() {
     // A second proposal must not silently replace the first and restart the
     // governance clock.
     let result = client.try_propose_threshold_change(&admin, &unit_id, &600);
-    assert!(
-        result.is_err(),
-        "second propose_threshold_change must be rejected while one is pending"
-    );
+    assert_eq!(result, Err(Ok(ContractError::PendingChangeExists)));
 }
 
 #[test]
@@ -169,10 +166,7 @@ fn set_threshold_cannot_bypass_timelock() {
 
     // No single call may change an existing threshold without the timelock.
     let result = client.try_set_threshold(&admin, &unit_id, &5000);
-    assert!(
-        result.is_err(),
-        "set_threshold must not change an existing threshold without the timelock"
-    );
+    assert_eq!(result, Err(Ok(ContractError::ThresholdAlreadySet)));
     assert_eq!(client.get_threshold(&unit_id), 500);
 }
 
@@ -192,4 +186,23 @@ fn pending_threshold_change_survives_ttl_archive() {
 
     client.apply_threshold_change(&admin, &unit_id);
     assert_eq!(client.get_threshold(&unit_id), 500);
+}
+
+#[test]
+fn reset_compromised_status_requires_compromised_unit() {
+    let (_env, client, admin, oracle) = setup();
+    let unit_id = 17u64;
+    client.assign_oracle(&admin, &unit_id, &oracle);
+
+    // A healthy unit cannot be reset.
+    let result = client.try_reset_compromised_status(&admin, &unit_id);
+    assert_eq!(result, Err(Ok(ContractError::UnitNotCompromised)));
+
+    // Compromise the unit, then reset succeeds.
+    client.log_reading(&oracle, &unit_id, &900);
+    client.log_reading(&oracle, &unit_id, &900);
+    client.log_reading(&oracle, &unit_id, &900);
+    assert!(client.is_compromised(&unit_id));
+    client.reset_compromised_status(&admin, &unit_id);
+    assert!(!client.is_compromised(&unit_id));
 }
