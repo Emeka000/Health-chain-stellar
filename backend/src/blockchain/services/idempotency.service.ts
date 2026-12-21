@@ -39,6 +39,19 @@ export class IdempotencyService {
     return exists === 1;
   }
 
+  async getIdempotencyValue(key: string): Promise<string | null> {
+    return this.redis.get(`${this.IDEMPOTENCY_PREFIX}${key}`);
+  }
+
+  async setIdempotencyKey(key: string, value: string): Promise<void> {
+    await this.redis.set(
+      `${this.IDEMPOTENCY_PREFIX}${key}`,
+      value,
+      'EX',
+      this.IDEMPOTENCY_TTL,
+    );
+  }
+
   async clearIdempotencyKey(key: string): Promise<void> {
     const fullKey = `${this.IDEMPOTENCY_PREFIX}${key}`;
     await this.redis.del(fullKey);

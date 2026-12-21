@@ -10,6 +10,7 @@ import { IdempotencyService } from '../services/idempotency.service';
 import { JobDeduplicationPlugin } from '../plugins/job-deduplication.plugin';
 import { QueueMetricsService } from '../services/queue-metrics.service';
 import { SorobanService } from '../services/soroban.service';
+import { SorobanService as SorobanRpcService } from '../../soroban/soroban.service';
 import {
   TxConfirmedEvent,
   TxFailedEvent,
@@ -74,12 +75,21 @@ async function buildService(
       SorobanService,
       { provide: getQueueToken('soroban-tx-queue'), useValue: { add: jest.fn().mockResolvedValue({ id: 'j1' }), getJob: jest.fn(), getJobs: jest.fn().mockResolvedValue([]) } },
       { provide: getQueueToken('soroban-dlq'), useValue: { getJobs: jest.fn().mockResolvedValue([]) } },
-      { provide: IdempotencyService, useValue: { checkAndSetIdempotencyKey: jest.fn().mockResolvedValue(true), clearIdempotencyKey: jest.fn() } },
+      {
+        provide: IdempotencyService,
+        useValue: {
+          checkAndSetIdempotencyKey: jest.fn().mockResolvedValue(true),
+          getIdempotencyValue: jest.fn().mockResolvedValue(null),
+          setIdempotencyKey: jest.fn().mockResolvedValue(undefined),
+          clearIdempotencyKey: jest.fn(),
+        },
+      },
       { provide: JobDeduplicationPlugin, useValue: { checkAndSetJobDedup: jest.fn().mockResolvedValue(true) } },
       { provide: ConfirmationService, useValue: mockConfirmationService },
       { provide: QueueMetricsService, useValue: { getDetailedMetrics: jest.fn() } },
       { provide: EventEmitter2, useValue: mockEventEmitter },
       { provide: getRepositoryToken(OnChainTxStateEntity), useValue: txStateRepo },
+      { provide: SorobanRpcService, useValue: {} },
     ],
   }).compile();
 

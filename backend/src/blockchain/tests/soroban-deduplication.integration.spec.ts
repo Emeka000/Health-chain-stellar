@@ -9,6 +9,7 @@ import { ConfirmationService } from '../services/confirmation.service';
 import { QueueMetricsService } from '../services/queue-metrics.service';
 import { SorobanService } from '../services/soroban.service';
 import { SorobanTxJob } from '../types/soroban-tx.types';
+import { SorobanService as SorobanRpcService } from '../../soroban/soroban.service';
 
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 
@@ -18,6 +19,9 @@ describe('SorobanService - Job Deduplication Integration', () => {
   let mockDlq: any;
   let mockIdempotencyService: {
     checkAndSetIdempotencyKey: jest.Mock;
+    getIdempotencyValue: jest.Mock;
+    setIdempotencyKey: jest.Mock;
+    clearIdempotencyKey: jest.Mock;
   };
   let mockDeduplicationPlugin: {
     checkAndSetJobDedup: jest.Mock;
@@ -43,6 +47,9 @@ describe('SorobanService - Job Deduplication Integration', () => {
 
     mockIdempotencyService = {
       checkAndSetIdempotencyKey: jest.fn().mockResolvedValue(true),
+      getIdempotencyValue: jest.fn().mockResolvedValue(null),
+      setIdempotencyKey: jest.fn().mockResolvedValue(undefined),
+      clearIdempotencyKey: jest.fn().mockResolvedValue(undefined),
     };
 
     mockDeduplicationPlugin = {
@@ -83,6 +90,7 @@ describe('SorobanService - Job Deduplication Integration', () => {
             }),
           },
         },
+        { provide: SorobanRpcService, useValue: {} },
       ],
     }).compile();
 
@@ -97,9 +105,6 @@ describe('SorobanService - Job Deduplication Integration', () => {
         idempotencyKey: 'new-tx-1',
       };
 
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        true,
-      );
       mockDeduplicationPlugin.checkAndSetJobDedup.mockResolvedValueOnce(true);
 
       const jobId = await service.submitTransaction(job);
@@ -120,9 +125,6 @@ describe('SorobanService - Job Deduplication Integration', () => {
         idempotencyKey: 'dup-tx-1',
       };
 
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        true,
-      );
       mockDeduplicationPlugin.checkAndSetJobDedup.mockResolvedValueOnce(false); // Suppressed
 
       await expect(service.submitTransaction(job)).rejects.toThrow(
@@ -140,9 +142,10 @@ describe('SorobanService - Job Deduplication Integration', () => {
         idempotencyKey: 'existing-key',
       };
 
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        false,
-      ); // Already exists
+      mockIdempotencyService.getIdempotencyValue.mockResolvedValueOnce(
+        'existing-key',
+      );
+      mockTxQueue.getJob.mockResolvedValueOnce({ id: 'existing-key' });
 
       await expect(service.submitTransaction(job)).rejects.toThrow(
         'Duplicate submission - idempotency key already exists',
@@ -168,17 +171,11 @@ describe('SorobanService - Job Deduplication Integration', () => {
       };
 
       // First submission succeeds
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        true,
-      );
       mockDeduplicationPlugin.checkAndSetJobDedup.mockResolvedValueOnce(true);
       const result1 = await service.submitTransaction(job1);
       expect(result1).toBe('pay-1');
 
       // Second submission blocked by dedup (same payload)
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        true,
-      );
       mockDeduplicationPlugin.checkAndSetJobDedup.mockResolvedValueOnce(false); // Suppressed
 
       await expect(service.submitTransaction(job2)).rejects.toThrow(
@@ -198,9 +195,6 @@ describe('SorobanService - Job Deduplication Integration', () => {
       };
 
       // First submission
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        true,
-      );
       mockDeduplicationPlugin.checkAndSetJobDedup.mockResolvedValueOnce(true);
       const result1 = await service.submitTransaction(job);
       expect(result1).toBe('batch-1');
@@ -230,9 +224,6 @@ describe('SorobanService - Job Deduplication Integration', () => {
         idempotencyKey: 'complex-1',
       };
 
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        true,
-      );
       mockDeduplicationPlugin.checkAndSetJobDedup.mockResolvedValueOnce(true);
 
       await service.submitTransaction(job);
@@ -260,10 +251,6 @@ describe('SorobanService - Job Deduplication Integration', () => {
           ...baseJob,
           idempotencyKey: `event-${i}`,
         };
-
-        mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-          true,
-        );
 
         // Only first is allowed, rest are suppressed
         const isDedupNew = i === 0;
@@ -297,8 +284,6 @@ describe('SorobanService - Job Deduplication Integration', () => {
 
       // Without deduplication, all 50 jobs would be queued
       // With deduplication, only 1 queued, 49 suppressed
-
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValue(true);
 
       for (let i = 0; i < 50; i++) {
         const isDedupNew = i === 0;

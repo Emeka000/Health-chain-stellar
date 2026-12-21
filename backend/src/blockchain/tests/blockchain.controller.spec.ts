@@ -54,6 +54,9 @@ describe('BlockchainController', () => {
       }),
       processWebhookCallback: jest.fn().mockResolvedValue(undefined),
       checkAndSetCallbackIdempotency: jest.fn().mockResolvedValue(true),
+      claimCallbackProcessing: jest.fn().mockResolvedValue(true),
+      markCallbackProcessed: jest.fn().mockResolvedValue(undefined),
+      releaseCallbackClaim: jest.fn().mockResolvedValue(undefined),
     } as unknown as jest.Mocked<SorobanService>;
 
     mockQueueMetricsService = {
@@ -234,9 +237,7 @@ describe('BlockchainController', () => {
         .update(canonicalizePayload(payload))
         .digest('hex');
 
-      mockSorobanService.checkAndSetCallbackIdempotency.mockResolvedValueOnce(
-        false,
-      );
+      mockSorobanService.claimCallbackProcessing.mockResolvedValueOnce(false);
 
       const req = {
         headers: { 'x-webhook-signature': signature },

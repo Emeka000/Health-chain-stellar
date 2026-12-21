@@ -9,8 +9,7 @@ import { UserRole } from '../auth/enums/user-role.enum';
 import { PermissionsService } from '../auth/permissions.service';
 import { RestrictionLevel } from '../organizations/enums/org-lifecycle.enum';
 import { OrgVerificationLifecycleService } from '../organizations/services/org-verification-lifecycle.service';
-import { LIFEBANK_REQUESTS_METHODS } from '../blockchain/contracts/lifebank-contracts';
-import { SorobanService } from '../blockchain/services/soroban.service';
+import { BloodComponent } from '../blood-units/enums/blood-component.enum';
 import { CompensationService } from '../common/compensation/compensation.service';
 import {
   BloodRequestIrrecoverableError,
@@ -33,6 +32,10 @@ import {
   BloodRequestStatus,
 } from './enums/blood-request-status.enum';
 import { UrgencyLevel } from './enums/urgency-level.enum';
+import {
+  ChainBloodComponent,
+  ChainUrgency,
+} from './services/blood-request-chain.service';
 import { TriageScoringService } from './services/triage-scoring.service';
 import {
   BLOOD_REQUEST_QUEUE,
@@ -57,7 +60,6 @@ export class BloodRequestsService {
     @InjectRepository(RequestStatusHistoryEntity)
     private readonly requestStatusHistoryRepo: Repository<RequestStatusHistoryEntity>,
     private readonly inventoryService: InventoryService,
-    private readonly sorobanService: SorobanService,
     private readonly orgVerificationLifecycleService: OrgVerificationLifecycleService,
     private readonly compensationService: CompensationService,
     private readonly chainService: BloodRequestChainService,
@@ -186,6 +188,7 @@ export class BloodRequestsService {
       component: string;
       quantity: number;
     }> = [];
+    let chainSubmissionStarted = false;
 
     try {
       // 1. Reserve inventory for each item
@@ -209,26 +212,49 @@ export class BloodRequestsService {
       }
 
       // 2. Submit to blockchain
-      const chainPayload = dto.items.map((i) => ({
-        bloodBankId: i.bloodBankId || dto.hospitalId,
-        bloodType: i.bloodType.trim(),
-        component: i.component,
-        quantity: i.quantityMl ?? i.quantity,
-      }));
+      const components = new Set(dto.items.map((item) => item.component));
+      if (components.size !== 1) {
+        throw new BadRequestException(
+          'All items in a blood request must use the same component',
+        );
+      }
 
+      const chainComponentByBloodComponent: Partial<
+        Record<BloodComponent, ChainBloodComponent>
+      > = {
+        [BloodComponent.WHOLE_BLOOD]: ChainBloodComponent.WholeBlood,
+        [BloodComponent.RED_CELLS]: ChainBloodComponent.RedCells,
+        [BloodComponent.PLASMA]: ChainBloodComponent.Plasma,
+        [BloodComponent.PLATELETS]: ChainBloodComponent.Platelets,
+      };
+      const chainComponent =
+        chainComponentByBloodComponent[dto.items[0].component];
+      if (chainComponent === undefined) {
+        throw new BadRequestException(
+          `Blood component ${dto.items[0].component} is not supported by the requests contract`,
+        );
+      }
+
+      const chainUrgencyByRequestUrgency: Record<RequestUrgency, ChainUrgency> = {
+        [RequestUrgency.CRITICAL]: ChainUrgency.Critical,
+        [RequestUrgency.URGENT]: ChainUrgency.Urgent,
+        [RequestUrgency.ROUTINE]: ChainUrgency.Routine,
+        [RequestUrgency.SCHEDULED]: ChainUrgency.Routine,
+      };
       const idempotencyKey = `blood-request:${requestNumber}`;
-      const chainResult = await this.sorobanService.invokeContractMethod({
-        contractId: LIFEBANK_REQUESTS_METHODS.CONTRACT_ID,
-        method: LIFEBANK_REQUESTS_METHODS.CREATE_REQUEST,
-        args: {
-          requestNumber,
-          hospitalId: dto.hospitalId,
-          requiredBy: requiredBy.toISOString(),
-          urgency,
-          items: chainPayload,
-          idempotencyKey,
+      chainSubmissionStarted = true;
+      const chainTransactionHash = await this.chainService.submitToChain(
+        requestNumber,
+        dto.hospitalId,
+        reserved,
+        user.email,
+        {
+          hospitalAddress: dto.hospitalId,
+          component: chainComponent,
+          urgency: chainUrgencyByRequestUrgency[urgency],
+          requiredByTimestamp: Math.floor(requiredBy.getTime() / 1000),
         },
-      });
+      );
 
       // 3. Persist the request and its items
       const request = this.bloodRequestRepo.create({
@@ -239,7 +265,8 @@ export class BloodRequestsService {
         urgencyLevel,
         status: RequestStatus.PENDING,
         slaResponseDueAt,
-        chainRequestId: chainResult?.requestId ?? null,
+        blockchainTxHash: chainTransactionHash,
+        chainRequestId: null,
         idempotencyKey,
         notes: dto.notes ?? null,
         createdBy: user.id,
@@ -254,7 +281,7 @@ export class BloodRequestsService {
           quantityMl: item.quantityMl ?? item.quantity,
           bloodBankId: item.bloodBankId || dto.hospitalId,
           priority: item.priority ?? ItemPriority.ROUTINE,
-          chainItemId: chainResult?.itemIds?.[index] ?? null,
+          chainItemId: null,
         }),
       );
       await this.bloodRequestItemRepo.save(items);
@@ -278,6 +305,13 @@ export class BloodRequestsService {
         data: saved,
       };
     } catch (error) {
+      if (
+        chainSubmissionStarted &&
+        error instanceof BloodRequestIrrecoverableError
+      ) {
+        throw error;
+      }
+
       // Compensate: release any reserved inventory
       for (const r of reserved) {
         try {
