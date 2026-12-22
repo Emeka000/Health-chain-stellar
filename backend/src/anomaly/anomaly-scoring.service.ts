@@ -203,7 +203,7 @@ export class AnomalyScoringService {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    const qb = this.anomalyRepo
+    const existing = await this.anomalyRepo
       .createQueryBuilder('a')
       .where('a.type = :type', { type: data.type })
       .andWhere('a.status = :status', { status: AnomalyStatus.OPEN })
