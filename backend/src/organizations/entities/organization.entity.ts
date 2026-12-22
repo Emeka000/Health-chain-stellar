@@ -14,6 +14,7 @@ import { UserEntity } from '../../users/entities/user.entity';
 import { OrganizationType } from '../enums/organization-type.enum';
 import { OrganizationVerificationStatus } from '../enums/organization-verification-status.enum';
 import { VerificationStatus } from '../enums/verification-status.enum';
+import { VerificationSource } from '../enums/verification-sync-status.enum';
 
 @Entity('organizations')
 @Index('IDX_ORGANIZATIONS_TYPE', ['type'])
@@ -164,6 +165,17 @@ export class OrganizationEntity extends BaseEntity {
 
   @Column({ name: 'sync_retry_count', type: 'int', default: 0, nullable: true })
   syncRetryCount?: number | null;
+
+  @Column({
+    name: 'verification_source',
+    type: 'varchar',
+    length: 50,
+    default: VerificationSource.BACKEND,
+  })
+  verificationSource!: VerificationSource;
+
+  @Column({ name: 'sync_error_message', type: 'text', nullable: true })
+  syncErrorMessage?: string | null;
 
   @Column({ name: 'verification_tx_hash', type: 'varchar', length: 128, nullable: true })
   verificationTxHash?: string | null;
