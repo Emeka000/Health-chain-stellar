@@ -39,7 +39,7 @@ export class RidersController {
   @Get(':id')
   @ApiOperation({ summary: 'Get rider by id' })
   @UseGuards(JwtAuthGuard)
-  async getRider(@Param('id', ParseIntPipe) id: number) {
-    return this.ridersService.findById(id);
+  async getRider(@Param('id') id: string) {
+    return this.ridersService.findOne(id);
   }
 }

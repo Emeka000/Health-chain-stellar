@@ -376,7 +376,7 @@ export class RidersService {
     const riders = await this.riderRepository.find({
       where: { isVerified: true },
       relations: ['user'],
-      order: { rating: 'DESC', totalDeliveries: 'DESC' },
+      order: { rating: 'DESC', completedDeliveries: 'DESC' },
       take: limit,
     });
 
@@ -387,7 +387,7 @@ export class RidersService {
         riderId: rider.id,
         name: rider.user?.name ?? null,
         rating: rider.rating,
-        totalDeliveries: rider.totalDeliveries,
+        totalDeliveries: rider.completedDeliveries,
       })),
     };
   }
@@ -403,7 +403,7 @@ export class RidersService {
       data: {
         riderId: rider.id,
         rating: rider.rating,
-        totalDeliveries: rider.totalDeliveries,
+        totalDeliveries: rider.completedDeliveries,
         activeDeliveries: activeDeliveries.get(rider.id) ?? 0,
         status: rider.status,
         isVerified: rider.isVerified,
