@@ -706,6 +706,18 @@ export const AUDIT_EVENT_CATALOG: Record<string, AuditEventDefinition> = {
     requiresBeforeAfter: true,
     retentionYears: 10,
   },
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Participant Consent
+  // ═══════════════════════════════════════════════════════════════════════════
+  'consent.withdrawn': {
+    action: 'consent.withdrawn',
+    category: AuditCategory.COMPLIANCE,
+    severity: AuditSeverity.HIGH,
+    description: 'Participant withdrew consent to the active terms',
+    requiresBeforeAfter: true,
+    retentionYears: 10,
+  },
 };
 
 /**

@@ -7,6 +7,7 @@ import {
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 
+import { AuditLogService } from '../common/audit/audit-log.service';
 import { ConsentRecordEntity } from './entities/consent-record.entity';
 import { ConsentTermEntity } from './entities/consent-term.entity';
 
@@ -19,6 +20,7 @@ export class ConsentService {
     private readonly termRepo: Repository<ConsentTermEntity>,
     @InjectRepository(ConsentRecordEntity)
     private readonly recordRepo: Repository<ConsentRecordEntity>,
+    private readonly auditLogService: AuditLogService,
   ) {}
 
   // ── Term management ───────────────────────────────────────────────────────
@@ -96,6 +98,45 @@ export class ConsentService {
       `Consent recorded for participant ${params.participantId} under term ${activeTerm.versionLabel}`,
     );
     return saved;
+  }
+
+  /**
+   * Withdraw the participant's active consent. Deactivates the active record
+   * so that consent-gated flows (donations, pledges) reject until consent is
+   * given again, and writes an audit event.
+   */
+  async withdrawConsent(params: {
+    participantId: string;
+    actorRole: string;
+  }): Promise<{ withdrawn: true; revokedAt: Date }> {
+    const activeRecord = await this.getActiveConsent(params.participantId);
+    if (!activeRecord) {
+      throw new NotFoundException('No active consent found to withdraw.');
+    }
+
+    const revokedAt = new Date();
+    await this.recordRepo.update(
+      { id: activeRecord.id },
+      { isActive: false, revokedAt },
+    );
+
+    await this.auditLogService.insert({
+      actorId: params.participantId,
+      actorRole: params.actorRole,
+      action: 'consent.withdrawn',
+      resourceType: 'ConsentRecord',
+      resourceId: activeRecord.id,
+      previousValue: {
+        isActive: true,
+        versionHashAtConsent: activeRecord.versionHashAtConsent,
+      },
+      nextValue: { isActive: false, revokedAt: revokedAt.toISOString() },
+    });
+
+    this.logger.log(
+      `Consent withdrawn for participant ${params.participantId} (record ${activeRecord.id})`,
+    );
+    return { withdrawn: true, revokedAt };
   }
 
   /**
