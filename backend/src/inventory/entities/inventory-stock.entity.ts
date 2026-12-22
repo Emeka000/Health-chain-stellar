@@ -28,7 +28,7 @@ export const ML_PER_BLOOD_UNIT = 450;
 @Index('idx_inventory_stocks_bank', ['bloodBankId'])
 @Index('idx_inventory_stocks_blood_type', ['bloodType'])
 export class InventoryStockEntity {
-  @PrimaryGeneratedColumn('.uuid')
+  @PrimaryGeneratedColumn('uuid')
   id: string;
 
   @Column({ name: 'blood_bank_id', type: 'varchar', length: 64 })

@@ -261,7 +261,7 @@ export class InventoryAlertService {
       }
 
       // Convert ml stock to unit count before comparing against unit thresholds.
-      const availableUnits = item.availableUnitsCount;
+      const availableUnits = item.getAvailableUnitCount();
 
       if (availableUnits <= criticalThreshold) {
         await this.createAlert({
