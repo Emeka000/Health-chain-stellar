@@ -71,6 +71,12 @@ interface StreamState {
 }
 
 const EVENT_RETENTION_MS = 5 * 60_000;
+const ASSIGNED_RIDER_CACHE_TTL_MS = 30_000;
+
+interface AssignedRiderCacheEntry {
+  riderId: string | undefined;
+  expiresAt: number;
+}
 
 @WebSocketGateway({
   namespace: '/tracking',
@@ -90,6 +96,7 @@ export class TrackingGateway
   private readonly heartbeatInterval = 30_000;
   private readonly connectedClients = new Map<string, ClientContext>();
   private readonly streamStates = new Map<string, StreamState>();
+  private readonly assignedRiderCache = new Map<string, AssignedRiderCacheEntry>();
 
   constructor(
     private readonly jwtService: JwtService,
