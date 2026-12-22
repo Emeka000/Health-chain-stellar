@@ -434,6 +434,14 @@ export const AUDIT_EVENT_CATALOG: Record<string, AuditEventDefinition> = {
     requiresBeforeAfter: true,
     retentionYears: 10,
   },
+  'dispute.evidence.added': {
+    action: 'dispute.evidence.added',
+    category: AuditCategory.DATA_MODIFICATION,
+    severity: AuditSeverity.MEDIUM,
+    description: 'Evidence added to dispute',
+    requiresBeforeAfter: true,
+    retentionYears: 10,
+  },
 
   // ═══════════════════════════════════════════════════════════════════════════
   // Organization Management

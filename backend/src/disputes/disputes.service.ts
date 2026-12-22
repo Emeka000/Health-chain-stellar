@@ -22,7 +22,6 @@ import {
 import { NotificationsService } from '../notifications/notifications.service';
 import { NotificationChannel } from '../notifications/enums/notification-channel.enum';
 import { OrderEntity } from '../orders/entities/order.entity';
-import { PaymentEntity } from '../payments/entities/payment.entity';
 import { PermissionsService } from '../auth/permissions.service';
 import { Permission } from '../auth/enums/permission.enum';
 
@@ -54,16 +53,22 @@ export class DisputesService {
     private readonly reconciliationLogRepo: Repository<ReconciliationLogEntity>,
     @InjectRepository(OrderEntity)
     private readonly orderRepo: Repository<OrderEntity>,
-    @InjectRepository(PaymentEntity)
-    private readonly paymentRepo: Repository<PaymentEntity>,
     private readonly permissionsService: PermissionsService,
     private readonly sorobanService: SorobanService,
     private readonly notificationsService: NotificationsService,
   ) {}
 
-  async open(dto: OpenDisputeDto, openedBy: string): Promise<DisputeEntity> {
+  async open(dto: OpenDisputeDto, openedBy: string, openedByRole: string): Promise<DisputeEntity> {
     if (!dto.orderId && !dto.paymentId) {
       throw new BadRequestException('A dispute must reference an orderId or a paymentId');
+    }
+
+    // No payments module/entity exists in this backend yet, so a paymentId cannot be
+    // verified against a source of truth. Reject it rather than store an unverified link.
+    if (dto.paymentId) {
+      throw new BadRequestException(
+        'paymentId references are not supported yet; open the dispute with an orderId',
+      );
     }
 
     let order: OrderEntity | null = null;
@@ -74,27 +79,9 @@ export class DisputesService {
       }
     }
 
-    if (dto.paymentId) {
-      const payment = await this.paymentRepo.findOne({ where: { id: dto.paymentId } });
-      if (!payment) {
-        throw new BadRequestException(`Payment '${dto.paymentId}' not found`);
-      }
-      if (order && payment.orderId && payment.orderId !== order.id) {
-        throw new BadRequestException(
-          `Payment '${dto.paymentId}' does not belong to order '${order.id}'`,
-        );
-      }
-      if (!order && payment.orderId) {
-        order = await this.orderRepo.findOne({ where: { id: payment.orderId } });
-        if (!order) {
-          throw new BadRequestException(`Order '${payment.orderId}' not found`);
-        }
-      }
-    }
+    await this.assertCanOpenDispute(order, openedBy, openedByRole);
 
-    await this.assertCanOpenDispute(order, openedBy);
-
-    const timeoutOwner: 'CHAIN' | 'BACKEND' = dto.paymentId ? 'CHAIN' : 'BACKEND';
+    const timeoutOwner: 'CHAIN' | 'BACKEND' = 'BACKEND';
     const deadline = new Date(Date.now() + DEFAULT_DISPUTE_TIMEOUT_SECONDS * 1000);
     const dispute = this.disputeRepo.create({
       orderId: dto.orderId ?? null,
@@ -115,6 +102,7 @@ export class DisputesService {
   private async assertCanOpenDispute(
     order: OrderEntity | null,
     userId: string,
+    role: string,
   ): Promise<void> {
     if (order) {
       const hospitalId = (order as any).hospitalId ?? (order as any).hospital?.id ?? null;
@@ -125,11 +113,8 @@ export class DisputesService {
       }
     }
 
-    const canResolve = await this.permissionsService.hasPermission(
-      userId,
-      Permission.DISPUTE_RESOLVE,
-    );
-    if (!canResolve) {
+    const rolePermissions = await this.permissionsService.getPermissionsForRole(role);
+    if (!rolePermissions.includes(Permission.DISPUTE_RESOLVE)) {
       throw new ForbiddenException('You are not allowed to open a dispute for this order');
     }
   }
