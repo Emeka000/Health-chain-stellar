@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
@@ -9,8 +10,11 @@ import { ConfigService } from '@nestjs/config';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 
+import Redis from 'ioredis';
 import { LessThan, Repository } from 'typeorm';
 
+import { runSingletonJob } from '../common/utils/singleton-job.util';
+import { REDIS_CLIENT } from '../redis/redis.constants';
 import {
   BatchSaveLocationsDto,
   LocationQueryDto,
@@ -56,6 +60,7 @@ export interface GeoJsonFeature {
 
 /** Retention period in days. */
 const RETENTION_DAYS = 30;
+const LOCATION_CLEANUP_LOCK_TTL_MS = 30 * 60 * 1000;
 
 /** Default Douglas-Peucker epsilon in degrees (~11 m). */
 const DEFAULT_DP_EPSILON = 0.0001;
@@ -71,6 +76,7 @@ export class LocationHistoryService {
     @InjectRepository(LocationHistoryEntity)
     private readonly locationRepository: Repository<LocationHistoryEntity>,
     private readonly configService: ConfigService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
   // ── Write operations ────────────────────────────────────────────────
@@ -307,6 +313,16 @@ export class LocationHistoryService {
 
   @Cron(CronExpression.EVERY_DAY_AT_2AM)
   async cleanupOldLocations(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'location-history-cleanup',
+      LOCATION_CLEANUP_LOCK_TTL_MS,
+      () => this.executeLocationCleanup(),
+    );
+  }
+
+  private async executeLocationCleanup(): Promise<void> {
     const cutoff = new Date();
     cutoff.setDate(cutoff.getDate() - RETENTION_DAYS);
 
