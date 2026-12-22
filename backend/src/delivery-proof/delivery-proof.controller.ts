@@ -17,7 +17,10 @@ import type { Request } from 'express';
 
 import { CreateDeliveryProofDto } from './dto/create-delivery-proof.dto';
 import { DeliveryProofQueryDto } from './dto/delivery-proof-query.dto';
-import { DeliveryProofService } from './delivery-proof.service';
+import {
+  DeliveryProofActor,
+  DeliveryProofService,
+} from './delivery-proof.service';
 import { UploadPhotoDto } from './dto/upload-photo.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../auth/guards/permissions.guard';
@@ -28,6 +31,14 @@ interface AuthenticatedUser {
   id: string;
   role: string;
   permissions?: Permission[];
+}
+
+function toDeliveryProofActor(user: AuthenticatedUser): DeliveryProofActor {
+  return {
+    userId: user.id,
+    roles: [user.role],
+    permissions: user.permissions,
+  };
 }
 
 @ApiTags('delivery-proofs')
@@ -42,7 +53,10 @@ export class DeliveryProofController {
   @ApiResponse({ status: 201, description: 'Delivery proof created' })
   @RequirePermissions(Permission.DELIVERY_PROOF_CREATE)
   create(@Body() dto: CreateDeliveryProofDto, @Req() req: Request) {
-    return this.deliveryProofService.create(dto, req.user as AuthenticatedUser);
+    return this.deliveryProofService.create(
+      dto,
+      toDeliveryProofActor(req.user as AuthenticatedUser),
+    );
   }
 
   @Post(':orderId/upload')
@@ -59,7 +73,7 @@ export class DeliveryProofController {
     return this.deliveryProofService.uploadPhoto(
       orderId,
       file,
-      req.user as AuthenticatedUser,
+      toDeliveryProofActor(req.user as AuthenticatedUser),
     );
   }
 
@@ -68,7 +82,10 @@ export class DeliveryProofController {
   @ApiResponse({ status: 200, description: 'Delivery proof found' })
   @RequirePermissions(Permission.DELIVERY_PROOF_READ)
   getOne(@Param('id') id: string, @Req() req: Request) {
-    return this.deliveryProofService.getOne(id, req.user as AuthenticatedUser);
+    return this.deliveryProofService.getOne(
+      id,
+      toDeliveryProofActor(req.user as AuthenticatedUser),
+    );
   }
 
   @Get()
@@ -76,7 +93,10 @@ export class DeliveryProofController {
   @ApiResponse({ status: 200, description: 'Delivery proofs listed' })
   @RequirePermissions(Permission.DELIVERY_PROOF_READ)
   query(@Query() query: DeliveryProofQueryDto, @Req() req: Request) {
-    return this.deliveryProofService.query(query, req.user as AuthenticatedUser);
+    return this.deliveryProofService.query(
+      query,
+      toDeliveryProofActor(req.user as AuthenticatedUser),
+    );
   }
 
   @Get('rider/:riderId')
@@ -84,9 +104,9 @@ export class DeliveryProofController {
   @ApiResponse({ status: 200, description: 'Delivery proofs listed' })
   @RequirePermissions(Permission.DELIVERY_PROOF_READ)
   byRider(@Param('riderId') riderId: string, @Req() req: Request) {
-    return this.deliveryProofService.byRider(
+    return this.deliveryProofService.getProofsByRider(
       riderId,
-      req.user as AuthenticatedUser,
+      toDeliveryProofActor(req.user as AuthenticatedUser),
     );
   }
 
@@ -95,9 +115,9 @@ export class DeliveryProofController {
   @ApiResponse({ status: 200, description: 'Delivery proofs listed' })
   @RequirePermissions(Permission.DELIVERY_PROOF_READ)
   byRequest(@Param('requestId') requestId: string, @Req() req: Request) {
-    return this.deliveryProofService.byRequest(
+    return this.deliveryProofService.getProofsByRequest(
       requestId,
-      req.user as AuthenticatedUser,
+      toDeliveryProofActor(req.user as AuthenticatedUser),
     );
   }
 
@@ -105,7 +125,13 @@ export class DeliveryProofController {
   @ApiOperation({ summary: 'Get delivery proof statistics' })
   @ApiResponse({ status: 200, description: 'Statistics returned' })
   @RequirePermissions(Permission.DELIVERY_PROOF_READ)
-  statistics(@Req() req: Request) {
-    return this.deliveryProofService.statistics(req.user as AuthenticatedUser);
+  statistics(@Query('riderId') riderId: string | undefined, @Req() req: Request) {
+    const actor = toDeliveryProofActor(req.user as AuthenticatedUser);
+    // Default to the caller's own stats so an unfiltered request never returns
+    // platform-wide aggregates to non-admin callers.
+    return this.deliveryProofService.getDeliveryStatistics(
+      riderId ?? actor.userId,
+      actor,
+    );
   }
 }

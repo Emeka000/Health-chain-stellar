@@ -12,6 +12,15 @@ import {
 export class DeliveryProofQueryDto {
   @IsOptional()
   @IsString()
+  orderId?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  deliveryId?: number;
+
+  @IsOptional()
+  @IsString()
   riderId?: string;
 
   @IsOptional()
