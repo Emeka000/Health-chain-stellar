@@ -1,15 +1,20 @@
 /// <reference types="jest" />
 import { Test, TestingModule } from '@nestjs/testing';
+import { ConfigService } from '@nestjs/config';
 
 import {
   computeBackoffDelay,
   SorobanTxProcessor,
 } from '../processors/soroban-tx.processor';
 import { QueueMetricsService } from '../services/queue-metrics.service';
+import { SorobanService } from '../services/soroban.service';
 import { SorobanTxJob } from '../types/soroban-tx.types';
 
 const mockQueueMetricsService = {
   incrementRetry: jest.fn(),
+};
+const mockSorobanService = {
+  releaseIdempotencyKey: jest.fn().mockResolvedValue(undefined),
 };
 
 describe('SorobanTxProcessor', () => {
@@ -17,10 +22,13 @@ describe('SorobanTxProcessor', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockSorobanService.releaseIdempotencyKey.mockResolvedValue(undefined);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         SorobanTxProcessor,
         { provide: QueueMetricsService, useValue: mockQueueMetricsService },
+        { provide: ConfigService, useValue: { get: jest.fn() } },
+        { provide: SorobanService, useValue: mockSorobanService },
       ],
     }).compile();
 
@@ -164,6 +172,26 @@ describe('SorobanTxProcessor', () => {
       await processor.handleJobFailure(jobId, error);
 
       expect(alertSpy).toHaveBeenCalledWith(jobId, error);
+    });
+
+    describe('onFailed', () => {
+      it('releases the idempotency key after the final attempt', async () => {
+        jest
+          .spyOn(processor, 'handleJobFailure')
+          .mockResolvedValueOnce(undefined);
+        const job = {
+          id: 'job-final',
+          data: { idempotencyKey: 'request-key' },
+          attemptsMade: 5,
+          opts: { attempts: 5 },
+        };
+
+        await processor.onFailed(job as any, new Error('terminal failure'));
+
+        expect(mockSorobanService.releaseIdempotencyKey).toHaveBeenCalledWith(
+          'request-key',
+        );
+      });
     });
 
     it('should log error details on job failure', async () => {

@@ -1,4 +1,4 @@
-import { Repository, SelectQueryBuilder, SaveOptions } from 'typeorm';
+import { Repository, SelectQueryBuilder, SaveOptions, UpdateResult } from 'typeorm';
 
 export class SoftDeleteRepository<Entity extends { deletedAt?: Date | null }> extends Repository<Entity> {
   /**
@@ -37,16 +37,20 @@ export class SoftDeleteRepository<Entity extends { deletedAt?: Date | null }> ex
   /**
    * Soft delete a record
    */
-  async softDelete(id: string | string[]): Promise<void> {
-    const ids = Array.isArray(id) ? id : [id];
-    await this.update({ id: ids } as any, { deletedAt: new Date() } as any);
+  async softDelete(
+    criteria: string | string[] | number | number[] | Date | Date[] | any,
+  ): Promise<UpdateResult> {
+    const ids = Array.isArray(criteria) ? criteria : [criteria];
+    return this.update({ id: ids } as any, { deletedAt: new Date() } as any);
   }
 
   /**
    * Restore a soft-deleted record
    */
-  async restore(id: string | string[]): Promise<void> {
-    const ids = Array.isArray(id) ? id : [id];
-    await this.update({ id: ids } as any, { deletedAt: null } as any);
+  async restore(
+    criteria: string | string[] | number | number[] | Date | Date[] | any,
+  ): Promise<UpdateResult> {
+    const ids = Array.isArray(criteria) ? criteria : [criteria];
+    return this.update({ id: ids } as any, { deletedAt: null } as any);
   }
 }

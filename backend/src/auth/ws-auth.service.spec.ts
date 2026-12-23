@@ -150,6 +150,31 @@ describe('WsAuthService', () => {
       });
     });
 
+    it('rejects a malformed token when verification returns no payload', async (done) => {
+      const socket = {
+        ...mockSocket,
+        handshake: {
+          ...mockSocket.handshake,
+          auth: { token: 'malformed.jwt.token' },
+        },
+      };
+      jwtService.decode.mockReturnValue({ header: { kid: 'key-1' } });
+      jwtService.verify.mockReturnValue(undefined as any);
+
+      const middleware = service.authenticate();
+      middleware(socket as any, (err?: Error) => {
+        expect(err).toBeDefined();
+        expect(err?.message).toContain('Invalid or expired token');
+        expect(socket.user).toBeUndefined();
+        expect(securityEventLogger.logEvent).toHaveBeenCalledWith(
+          expect.objectContaining({
+            eventType: SecurityEventType.WS_INVALID_TOKEN,
+          }),
+        );
+        done();
+      });
+    });
+
     it('✓ Test 4: Expired token should reject and audit WS_INVALID_TOKEN', async (done) => {
       const expiredPayload = {
         ...validPayload,

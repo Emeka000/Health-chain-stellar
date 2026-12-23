@@ -8,7 +8,10 @@ import { Repository, LessThan } from 'typeorm';
 
 import { REDIS_CLIENT } from '../redis/redis.constants';
 import { UserActivityEntity } from '../user-activity/entities/user-activity.entity';
+import { runSingletonJob } from '../common/utils/singleton-job.util';
 import { SensitiveDataService } from './sensitive-data.service';
+
+const RETENTION_JOB_LOCK_TTL_MS = 60 * 60 * 1000;
 
 @Injectable()
 export class RetentionService {
@@ -27,6 +30,16 @@ export class RetentionService {
     timeZone: 'UTC',
   })
   async cleanupStaleData(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'retention-job',
+      RETENTION_JOB_LOCK_TTL_MS,
+      () => this.executeStaleDataCleanup(),
+    );
+  }
+
+  private async executeStaleDataCleanup(): Promise<void> {
     this.logger.log(
       'Starting retention job for stale sessions, activity logs, and sensitive data',
     );

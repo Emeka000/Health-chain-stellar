@@ -119,9 +119,6 @@ export class SurgeSimulationService {
           bloodType: dto.bloodType,
         });
       }
-      if (dto.region) {
-        stockQuery.andWhere('s.region = :region', { region: dto.region });
-      }
 
       const _aggResult = await stockQuery.getRawOne<{ total: string }>();
       const totalMl = parseInt(_aggResult?.total ?? '0', 10);
@@ -215,6 +212,15 @@ export class SurgeSimulationService {
       createdBy,
     });
     return this.scenarioRepo.save(scenario);
+  }
+
+  async getScenario(scenarioId: string): Promise<SurgeScenarioEntity> {
+    const scenario = await this.scenarioRepo.findOne({
+      where: { id: scenarioId },
+    });
+    if (!scenario)
+      throw new NotFoundException(`Scenario ${scenarioId} not found`);
+    return scenario;
   }
 
   /** Replay a stored scenario deterministically using its seed */
@@ -322,6 +328,53 @@ export class SurgeSimulationService {
   }
 
   // ── Surge rule management ────────────────────────────────────────────────
+
+  /**
+   * Compare live stock (available ml per blood type) against each rule's
+   * threshold, activating rules whose stock has fallen below it and
+   * deactivating rules whose stock has recovered. Only changed rules are saved.
+   */
+  async evaluateSurge(): Promise<SurgeEvaluationResult> {
+    const rules = await this.surgeRuleRepo.find();
+
+    const stockRows = await this.inventoryRepo
+      .createQueryBuilder('s')
+      .select('s.bloodType', 'bloodType')
+      .addSelect('SUM(s.availableUnitsMl)', 'total')
+      .groupBy('s.bloodType')
+      .getRawMany<{ bloodType: BloodType; total: string | null }>();
+
+    const availableMlByType = new Map<BloodType, number>(
+      stockRows.map((row): [BloodType, number] => [
+        row.bloodType,
+        parseInt(row.total ?? '0', 10),
+      ]),
+    );
+
+    const activated: BloodType[] = [];
+    const deactivated: BloodType[] = [];
+    const changed: SurgeRuleEntity[] = [];
+
+    for (const rule of rules) {
+      const availableMl = availableMlByType.get(rule.bloodType) ?? 0;
+      const shouldBeActive = availableMl < rule.threshold;
+      if (shouldBeActive === rule.active) continue;
+
+      rule.active = shouldBeActive;
+      changed.push(rule);
+      (shouldBeActive ? activated : deactivated).push(rule.bloodType);
+    }
+
+    if (changed.length > 0) {
+      await this.surgeRuleRepo.save(changed);
+    }
+
+    return {
+      activated,
+      deactivated,
+      activeRules: rules.filter((rule) => rule.active),
+    };
+  }
 
   async findAllRules(): Promise<SurgeRuleEntity[]> {
     return this.surgeRuleRepo.find({ order: { createdAt: 'DESC' } });

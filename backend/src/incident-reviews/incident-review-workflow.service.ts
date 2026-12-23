@@ -136,10 +136,11 @@ export class IncidentReviewWorkflowService {
         incident.status = IncidentReviewStatus.ESCALATED;
         incident.escalationLevel = (incident.escalationLevel ?? 0) + 1;
         incident.escalatedAt = new Date();
+        const escalationHistory = (incident.metadata?.escalationHistory ?? []) as unknown[];
         incident.metadata = {
             ...incident.metadata,
             escalationHistory: [
-                ...(incident.metadata?.escalationHistory ?? []),
+                ...escalationHistory,
                 {
                     escalatedBy: input.escalatedBy,
                     escalatedAt: new Date().toISOString(),
@@ -180,7 +181,7 @@ export class IncidentReviewWorkflowService {
 
         // Check if all corrective actions are completed
         const actions = await this.actionRepo.find({
-            where: { incidentReview: { id: input.incidentReviewId } },
+            where: { reviewId: input.incidentReviewId },
         });
 
         const incompleteActions = actions.filter(

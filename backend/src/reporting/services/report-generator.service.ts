@@ -17,8 +17,8 @@ export class ReportGeneratorService {
   private readonly logger = new Logger(ReportGeneratorService.name);
 
   constructor(
-    @InjectRepository(BloodRequest)
-    private readonly bloodRequestRepository: Repository<BloodRequest>,
+    @InjectRepository(BloodRequestEntity)
+    private readonly bloodRequestRepository: Repository<BloodRequestEntity>,
   ) {}
 
   async generateBloodRequestsCSV(requests: BloodRequest[]): Promise<Buffer> {

@@ -18,7 +18,6 @@ import {
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../../auth/guards/roles.guard';
 import { Roles } from '../../auth/decorators/roles.decorator';
-import { UserRole } from '../../auth/enums/user-role.enum';
 import { DispositionService } from '../services/disposition.service';
 import { CurrentUser } from '../../auth/decorators/current-user.decorator';
 import {
@@ -77,7 +76,7 @@ export class DispositionController {
   @ApiOperation({ summary: 'Post evaluate' })
   @ApiResponse({ status: 201, description: 'Resource created successfully' })
   @Post('evaluate')
-  @Roles(UserRole.OPERATIONS_STAFF, UserRole.BLOOD_BANK_ADMIN)
+  @Roles('operations_staff', 'blood_bank_admin')
   async evaluateFailedDelivery(@Body() dto: EvaluateDispositionDto) {
     return this.dispositionService.evaluateFailedDelivery(
       dto.bloodUnitId,
@@ -90,7 +89,7 @@ export class DispositionController {
   @ApiOperation({ summary: 'Post record' })
   @ApiResponse({ status: 201, description: 'Resource created successfully' })
   @Post('record')
-  @Roles(UserRole.OPERATIONS_STAFF, UserRole.BLOOD_BANK_ADMIN)
+  @Roles('operations_staff', 'blood_bank_admin')
   async recordDisposition(
     @Body() dto: RecordDispositionDto,
     @CurrentUser() user: any,
@@ -110,11 +109,7 @@ export class DispositionController {
   @ApiOperation({ summary: 'Get history :bloodUnitId' })
   @ApiResponse({ status: 200, description: 'Resource retrieved successfully' })
   @Get('history/:bloodUnitId')
-  @Roles(
-    UserRole.OPERATIONS_STAFF,
-    UserRole.BLOOD_BANK_ADMIN,
-    UserRole.HOSPITAL_ADMIN,
-  )
+  @Roles('operations_staff', 'blood_bank_admin', 'hospital_admin')
   async getDispositionHistory(@Param('bloodUnitId') bloodUnitId: string) {
     return this.dispositionService.getDispositionHistory(bloodUnitId);
   }

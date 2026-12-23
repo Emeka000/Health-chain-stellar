@@ -9,14 +9,18 @@ import {
 } from 'typeorm';
 
 import { OrderStatus } from '../enums/order-status.enum';
+import { UrgencyTier } from '../enums/urgency-tier.enum';
 import { EscalationTier } from '../../escalation/enums/escalation-tier.enum';
 import { FeeCalculationTrace } from '../../fee-policy/fee-policy-analyzer.service';
+import { ServiceLevel } from '../../fee-policy/entities/fee-policy.entity';
 
 @Entity('orders')
 @Index('IDX_ORDERS_HOSPITAL_ID', ['hospitalId'])
 @Index('IDX_ORDERS_BLOOD_BANK_ID', ['bloodBankId'])
 @Index('IDX_ORDERS_STATUS', ['status'])
 @Index('IDX_ORDERS_CREATED_AT', ['createdAt'])
+@Index('IDX_ORDERS_ON_CHAIN_REQUEST_ID', ['onChainRequestId'])
+@Index('IDX_ORDERS_ON_CHAIN_PAYMENT_ID', ['onChainPaymentId'])
 export class OrderEntity {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -89,5 +93,32 @@ export class OrderEntity {
     default: EscalationTier.NONE,
   })
   escalationTier: EscalationTier;
+
+  // Fee policy inputs. Nullable: rows created before these columns existed
+  // have no value, and fee computation must reject them explicitly.
+  @Column({ name: 'geography_code', type: 'varchar', length: 10, nullable: true })
+  geographyCode: string | null;
+
+  @Column({ name: 'urgency_tier', type: 'varchar', length: 16, nullable: true })
+  urgencyTier: UrgencyTier | null;
+
+  @Column({ name: 'estimated_distance_km', type: 'double precision', nullable: true })
+  estimatedDistanceKm: number | null;
+
+  @Column({ name: 'service_level', type: 'varchar', length: 16, nullable: true })
+  serviceLevel: ServiceLevel | null;
+
+  @Column({ name: 'partner_id', type: 'varchar', nullable: true })
+  partnerId: string | null;
+
+  // On-chain linkage used by the workflow orchestrator and the Soroban indexer.
+  @Column({ name: 'on_chain_request_id', type: 'varchar', nullable: true })
+  onChainRequestId: string | null;
+
+  @Column({ name: 'on_chain_payment_id', type: 'varchar', nullable: true })
+  onChainPaymentId: string | null;
+
+  @Column({ name: 'payment_status', type: 'varchar', nullable: true })
+  paymentStatus: string | null;
 }
 

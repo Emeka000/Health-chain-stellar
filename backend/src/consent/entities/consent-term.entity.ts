@@ -13,6 +13,10 @@ import {
  */
 @Entity('consent_terms')
 @Index('IDX_CONSENT_TERMS_ACTIVE', ['isActive'])
+@Index('UQ_CONSENT_TERMS_SINGLE_ACTIVE', ['isActive'], {
+  unique: true,
+  where: '"is_active" = true',
+})
 export class ConsentTermEntity {
   @PrimaryGeneratedColumn('uuid')
   id: string;

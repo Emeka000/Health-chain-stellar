@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
-import { LessThan, Repository } from 'typeorm';
+import { EntityManager, LessThan, Repository } from 'typeorm';
 
 import {
   PaginatedResponse,
@@ -234,5 +234,86 @@ export class InventoryService {
       if (result.affected === 1) return;
       if (attempt === 0) continue;
       throw new ConflictException(
+        'Inventory was updated by another request. Please retry.',
+      );
+    }
+  }
 
-/* … truncated 4397 chars — edit only what you need near the top … */
+  async getCriticalStockItems() {
+    const data = await this.customInventoryRepo.getCriticalStockItems();
+    return { message: 'Critical stock items retrieved successfully', data };
+  }
+
+  async getInventoryStats(hospitalId?: string) {
+    const data = await this.customInventoryRepo.getInventoryStats(hospitalId);
+    return { message: 'Inventory stats retrieved successfully', data };
+  }
+
+  async getReorderSummary() {
+    const data = await this.customInventoryRepo.getReorderSummary();
+    return { message: 'Reorder summary retrieved successfully', data };
+  }
+
+  /**
+   * Move `quantity` ml from available to reserved on a single stock row.
+   * Runs in a transaction and locks the row so concurrent reserve/release
+   * calls on the same row serialise instead of overwriting each other.
+   */
+  async reserveStock(id: string, quantity: number) {
+    this.assertPositiveQuantity(quantity);
+    const data = await this.inventoryRepo.manager.transaction(
+      async (manager) => {
+        const stock = await this.lockStockById(manager, id);
+        if (stock.availableUnitsMl < quantity) {
+          throw new ConflictException(
+            `Insufficient stock for item '${id}'. Available: ${stock.availableUnitsMl}, requested: ${quantity}.`,
+          );
+        }
+        stock.reserve(quantity);
+        return manager.save(stock);
+      },
+    );
+    return { message: 'Stock reserved successfully', data };
+  }
+
+  /**
+   * Move `quantity` ml from reserved back to available on a single stock row.
+   * Same locking strategy as `reserveStock`.
+   */
+  async releaseStock(id: string, quantity: number) {
+    this.assertPositiveQuantity(quantity);
+    const data = await this.inventoryRepo.manager.transaction(
+      async (manager) => {
+        const stock = await this.lockStockById(manager, id);
+        if (stock.reservedUnitsMl < quantity) {
+          throw new ConflictException(
+            `Cannot release ${quantity} for item '${id}': only ${stock.reservedUnitsMl} reserved.`,
+          );
+        }
+        stock.releaseReserved(quantity);
+        return manager.save(stock);
+      },
+    );
+    return { message: 'Stock released successfully', data };
+  }
+
+  private assertPositiveQuantity(quantity: number): void {
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      throw new ConflictException(
+        'Requested quantity must be a positive whole number of ml.',
+      );
+    }
+  }
+
+  private async lockStockById(
+    manager: EntityManager,
+    id: string,
+  ): Promise<InventoryStockEntity> {
+    const stock = await manager.findOne(InventoryStockEntity, {
+      where: { id },
+      lock: { mode: 'pessimistic_write' },
+    });
+    if (!stock) throw new NotFoundException(`Inventory item '${id}' not found`);
+    return stock;
+  }
+}
