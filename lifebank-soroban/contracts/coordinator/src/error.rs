@@ -101,6 +101,10 @@ mod tests {
             CoordinatorError::UnitCompromised,
             CoordinatorError::TemperatureCheckFailed,
             CoordinatorError::ReceiptNotConfirmed,
+            CoordinatorError::PaymentNotLocked,
+            CoordinatorError::PaymentNotEscrowed,
+            CoordinatorError::PaymentPayerMismatch,
+            CoordinatorError::PaymentUnitMismatch,
         ];
 
         let mut seen: Vec<u32> = Vec::new();

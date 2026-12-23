@@ -193,16 +193,6 @@ pub fn emit_request_expired(
     .publish(env);
 }
 
-#[contractevent(topics = ["delivery_failed"], data_format = "vec")]
-pub struct DeliveryFailed {
-    pub request_id: u64,
-    pub actor: Address,
-    pub rider: Option<Address>,
-    pub new_status: RequestStatus,
-    pub reservation_compromised: bool,
-    pub timestamp: u64,
-}
-
 pub fn emit_delivery_failed(
     env: &Env,
     request_id: u64,

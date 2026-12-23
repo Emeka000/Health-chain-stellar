@@ -94,6 +94,9 @@ pub enum DisputeOpener {
     Payer,
     Payee,
     Admin,
+    /// The settlement coordinator contract opened the dispute (e.g. after a
+    /// cold-chain excursion it attributed to this payment).
+    Coordinator,
 }
 
 #[contracttype]
@@ -1795,6 +1798,8 @@ impl PaymentContract {
             DisputeOpener::Payer
         } else if caller == payment.payee {
             DisputeOpener::Payee
+        } else if Self::is_coordinator(&env, &caller) {
+            DisputeOpener::Coordinator
         } else {
             DisputeOpener::Admin
         };

@@ -332,3 +332,27 @@ fn test_reject_from_approved_still_releases_units_to_available() {
         BloodStatus::Available
     );
 }
+
+// ── DeliveryFailed event (#1946) ─────────────────────────────────────────────
+
+#[test]
+fn test_failed_delivery_emits_delivery_failed_event() {
+    use soroban_sdk::{testutils::Events as _, Symbol, TryFromVal};
+
+    let h = in_progress();
+
+    h.client.update_request_status(
+        &h.admin,
+        &h.request_id,
+        &RequestStatus::Approved,
+        &reason(&h, "Rider accident, retry"),
+    );
+
+    let events = h.env.events().all();
+    let (event_contract, topics, _) = events.last().unwrap();
+    assert_eq!(event_contract, h.client.address);
+    assert_eq!(
+        Symbol::try_from_val(&h.env, &topics.get(0).unwrap()).unwrap(),
+        Symbol::new(&h.env, "delivery_failed")
+    );
+}
