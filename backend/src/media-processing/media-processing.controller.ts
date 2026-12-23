@@ -11,6 +11,7 @@ import {
   Query,
   Request,
   Res,
+  ServiceUnavailableException,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
@@ -30,6 +31,7 @@ import { Response } from 'express';
 import {
   MEDIA_OWNER_TYPES,
   MediaProcessingService,
+  MediaProcessingState,
   MediaUploadContext,
 } from './media-processing.service';
 
@@ -66,6 +68,7 @@ export class MediaProcessingController {
   })
   @ApiResponse({ status: 201, description: 'File processed and approved' })
   @ApiResponse({ status: 400, description: 'File rejected — see reason in response body' })
+  @ApiResponse({ status: 503, description: 'File quarantined — malware scanner unavailable, retry later' })
   async upload(
     @UploadedFile() file: Express.Multer.File,
     @Query('category') category: string,
@@ -84,7 +87,28 @@ export class MediaProcessingController {
       ownerType: resolvedOwnerType as MediaUploadContext['ownerType'],
       category: (category ?? 'profile') as MediaUploadContext['category'],
     };
+    if (!file) {
+      throw new BadRequestException('A file is required');
+    }
+
     const result = await this.mediaService.ingest(file, context);
+
+    if (result.state === MediaProcessingState.REJECTED) {
+      throw new BadRequestException({
+        statusCode: HttpStatus.BAD_REQUEST,
+        error: 'Bad Request',
+        message: result.rejectionReason ?? 'File rejected',
+        state: result.state,
+      });
+    }
+    if (result.state === MediaProcessingState.QUARANTINED) {
+      throw new ServiceUnavailableException({
+        statusCode: HttpStatus.SERVICE_UNAVAILABLE,
+        error: 'Service Unavailable',
+        message: result.rejectionReason ?? 'File quarantined',
+        state: result.state,
+      });
+    }
 
     // Issue a signed URL for the approved file
     const baseUrl = `${req.protocol}://${req.get('host')}`;
@@ -109,11 +133,25 @@ export class MediaProcessingController {
     @Res() res: Response,
   ) {
     const ownerId: string = req.user?.id ?? 'anonymous';
-    const fileId = this.mediaService.resolveSignedUrl(token, ownerId);
+    const file = await this.mediaService.resolveServableFile(token, ownerId);
 
-    // In a real implementation fileId would be looked up in FileMetadataService
-    // to get the actual storagePath.  Here we return the fileId for simplicity.
-    res.json({ fileId, servedAt: new Date().toISOString() });
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (file.sizeBytes !== null) {
+      res.setHeader('Content-Length', String(file.sizeBytes));
+    }
+
+    const stream = fs.createReadStream(file.storagePath);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(HttpStatus.NOT_FOUND).json({ message: 'File content unavailable' });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
   }
 
   /**

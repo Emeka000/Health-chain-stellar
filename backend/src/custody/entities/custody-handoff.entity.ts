@@ -1,11 +1,12 @@
 import { Entity, Column, Index } from 'typeorm';
 import { BaseEntity } from '../../common/entities/base.entity';
-import { CustodyActor, CustodyHandoffStatus } from '../enums/custody.enum';
+import { CustodyActor, CustodyChainStatus, CustodyHandoffStatus } from '../enums/custody.enum';
 
 @Entity('custody_handoffs')
 @Index(['bloodUnitId'])
 @Index(['orderId'])
 @Index(['status'])
+@Index(['chainStatus'])
 export class CustodyHandoffEntity extends BaseEntity {
   @Column({ name: 'blood_unit_id', type: 'varchar' })
   bloodUnitId: string;
@@ -39,6 +40,24 @@ export class CustodyHandoffEntity extends BaseEntity {
 
   @Column({ name: 'contract_event_id', type: 'varchar', nullable: true })
   contractEventId: string | null;
+
+  @Column({
+    name: 'chain_status',
+    type: 'varchar',
+    length: 32,
+    default: CustodyChainStatus.AWAITING_CONFIRMATION,
+  })
+  chainStatus: CustodyChainStatus;
+
+  /** Last on-chain transfer error, or the reason the transfer was skipped */
+  @Column({ name: 'chain_error', type: 'text', nullable: true })
+  chainError: string | null;
+
+  @Column({ name: 'chain_attempts', type: 'int', default: 0 })
+  chainAttempts: number;
+
+  @Column({ name: 'chain_last_attempt_at', type: 'timestamptz', nullable: true })
+  chainLastAttemptAt: Date | null;
 
   @Column({ name: 'confirmed_at', type: 'timestamptz', nullable: true })
   confirmedAt: Date | null;

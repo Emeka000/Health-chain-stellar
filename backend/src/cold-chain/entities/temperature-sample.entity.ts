@@ -3,6 +3,10 @@ import { BaseEntity } from '../../common/entities/base.entity';
 
 @Entity('temperature_samples')
 @Index(['deliveryId', 'recordedAt'])
+// Deduplicates retried / concurrent submissions of the same reading.
+@Index('UQ_temperature_samples_delivery_sensor_recorded', ['deliveryId', 'sensorId', 'recordedAt'], {
+  unique: true,
+})
 export class TemperatureSampleEntity extends BaseEntity {
   @Column({ name: 'delivery_id' })
   deliveryId: string;
@@ -18,6 +22,10 @@ export class TemperatureSampleEntity extends BaseEntity {
 
   @Column({ name: 'source', type: 'varchar', default: 'manual' })
   source: string; // 'manual' | 'iot' | 'rider'
+
+  /** Reporting sensor; empty string when the client does not send one. */
+  @Column({ name: 'sensor_id', type: 'varchar', length: 128, default: '' })
+  sensorId: string;
 
   @Column({ name: 'is_excursion', default: false })
   isExcursion: boolean;

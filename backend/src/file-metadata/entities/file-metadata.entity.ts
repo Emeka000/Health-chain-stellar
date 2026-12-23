@@ -6,6 +6,11 @@ export enum FileOwnerType {
   PROOF_BUNDLE = 'proof_bundle',
   BATCH_IMPORT = 'batch_import',
   QUARANTINE_EVIDENCE = 'quarantine_evidence',
+  // Media uploads (POST /media/upload). `owner_type` is a varchar column,
+  // so adding values here needs no schema migration.
+  USER = 'user',
+  ORGANIZATION = 'organization',
+  BLOOD_BANK = 'blood_bank',
 }
 
 export enum FileLifecycleStatus {

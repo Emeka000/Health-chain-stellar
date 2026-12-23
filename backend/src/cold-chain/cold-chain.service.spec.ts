@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -20,6 +21,7 @@ describe('ColdChainService', () => {
     create: jest.fn((x) => x),
     save: jest.fn((x) => Promise.resolve({ ...x, id: 'sample-uuid' })),
     find: jest.fn(() => Promise.resolve(samples)),
+    findOne: jest.fn(),
   };
 
   const mockComplianceRepo = {
@@ -266,5 +268,111 @@ describe('ColdChainService', () => {
 
     expect(complianceRecord?.suspensionTriggered).toBeFalsy();
     expect(mockEventEmitter.emit).not.toHaveBeenCalled();
+  });
+
+  describe('telemetry plausibility and deduplication', () => {
+    const dispatchedAt = new Date(Date.now() - 2 * 60 * 60_000); // 2h ago
+
+    beforeEach(() => {
+      mockDispatchRepo.findOne.mockResolvedValue({
+        id: 'd1',
+        orderId: 'd1',
+        createdAt: dispatchedAt,
+      } as DispatchRecord);
+    });
+
+    afterEach(() => {
+      mockDispatchRepo.findOne.mockResolvedValue({ id: 'd1', orderId: 'd1' } as DispatchRecord);
+    });
+
+    it.each([9999, -500, 60.1, -40.1, Number.NaN])(
+      'rejects an implausible temperature (%p) without touching compliance',
+      async (temperatureCelsius) => {
+        await expect(
+          service.ingest({ deliveryId: 'd1', temperatureCelsius }),
+        ).rejects.toThrow(BadRequestException);
+
+        expect(mockSampleRepo.save).not.toHaveBeenCalled();
+        expect(mockComplianceRepo.save).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects a recordedAt in the future beyond clock drift', async () => {
+      await expect(
+        service.ingest({
+          deliveryId: 'd1',
+          temperatureCelsius: 10,
+          recordedAt: new Date(Date.now() + 24 * 60 * 60_000).toISOString(),
+        }),
+      ).rejects.toThrow('recordedAt is in the future');
+
+      expect(mockSampleRepo.save).not.toHaveBeenCalled();
+      expect(mockComplianceRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('rejects a recordedAt before the delivery was dispatched', async () => {
+      await expect(
+        service.ingest({
+          deliveryId: 'd1',
+          temperatureCelsius: 10,
+          recordedAt: new Date(dispatchedAt.getTime() - 24 * 60 * 60_000).toISOString(),
+        }),
+      ).rejects.toThrow('recordedAt is before the delivery was dispatched');
+
+      expect(mockSampleRepo.save).not.toHaveBeenCalled();
+    });
+
+    it('cannot inflate breach duration with a sample back-dated a day before dispatch', async () => {
+      const first = new Date(dispatchedAt.getTime() + 60_000);
+      samples = [sample('s1', 10, first, true)];
+
+      await service.ingest({ deliveryId: 'd1', temperatureCelsius: 10, recordedAt: first.toISOString() });
+      expect(complianceRecord?.breachDurationMinutes).toBe(0);
+
+      await expect(
+        service.ingest({
+          deliveryId: 'd1',
+          temperatureCelsius: 10,
+          recordedAt: new Date(first.getTime() - 24 * 60 * 60_000).toISOString(),
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      expect(complianceRecord?.breachDurationMinutes).toBe(0);
+      expect(mockEventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('accepts a late upload recorded after dispatch', async () => {
+      const recordedAt = new Date(dispatchedAt.getTime() + 5 * 60_000);
+      samples = [sample('s1', 5, recordedAt, false)];
+
+      await service.ingest({ deliveryId: 'd1', temperatureCelsius: 5, recordedAt: recordedAt.toISOString() });
+
+      expect(mockSampleRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({ recordedAt, sensorId: '' }),
+      );
+      expect(complianceRecord?.isCompliant).toBe(true);
+    });
+
+    it('stores a duplicate sample once and does not recount excursions', async () => {
+      const recordedAt = new Date(dispatchedAt.getTime() + 10 * 60_000);
+      const stored = { id: 'existing', deliveryId: 'd1', sensorId: 'probe-1', recordedAt };
+      mockSampleRepo.save.mockRejectedValueOnce(
+        Object.assign(new Error('duplicate key'), { driverError: { code: '23505' } }),
+      );
+      mockSampleRepo.findOne.mockResolvedValueOnce(stored);
+
+      const result = await service.ingest({
+        deliveryId: 'd1',
+        sensorId: 'probe-1',
+        temperatureCelsius: 10,
+        recordedAt: recordedAt.toISOString(),
+      });
+
+      expect(result).toBe(stored);
+      expect(mockSampleRepo.findOne).toHaveBeenCalledWith({
+        where: { deliveryId: 'd1', sensorId: 'probe-1', recordedAt },
+      });
+      expect(mockComplianceRepo.save).not.toHaveBeenCalled();
+    });
   });
 });

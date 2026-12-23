@@ -7,11 +7,18 @@ import { createHash } from 'crypto';
 
 import { TemperatureSampleEntity } from './entities/temperature-sample.entity';
 import { DeliveryComplianceEntity } from './entities/delivery-compliance.entity';
-import { IngestTelemetryDto } from './dto/ingest-telemetry.dto';
+import {
+  IngestTelemetryDto,
+  TELEMETRY_TEMP_MAX_C,
+  TELEMETRY_TEMP_MIN_C,
+} from './dto/ingest-telemetry.dto';
 import { DispatchRecord } from '../dispatch/entities/dispatch-record.entity';
 
 const SAFE_MIN_C = 2;
 const SAFE_MAX_C = 8;
+
+/** Postgres unique_violation */
+const UNIQUE_VIOLATION = '23505';
 
 export interface ColdChainBreachEvent {
   deliveryId: string;
@@ -36,6 +43,8 @@ export class ColdChainBreachPayload implements ColdChainBreachEvent {
 @Injectable()
 export class ColdChainService {
   private readonly suspensionThresholdMinutes: number;
+  /** Tolerated device clock drift when validating `recordedAt`. */
+  private readonly maxClockSkewMs: number;
 
   constructor(
     @InjectRepository(TemperatureSampleEntity)
@@ -51,6 +60,8 @@ export class ColdChainService {
       'COLD_CHAIN_SUSPENSION_THRESHOLD_MINUTES',
       15,
     );
+    this.maxClockSkewMs =
+      this.configService.get<number>('COLD_CHAIN_MAX_CLOCK_SKEW_SECONDS', 120) * 1000;
   }
 
   async ingest(dto: IngestTelemetryDto): Promise<TemperatureSampleEntity> {
@@ -63,20 +74,75 @@ export class ColdChainService {
     }
 
     const temp = dto.temperatureCelsius;
+    if (
+      typeof temp !== 'number' ||
+      !Number.isFinite(temp) ||
+      temp < TELEMETRY_TEMP_MIN_C ||
+      temp > TELEMETRY_TEMP_MAX_C
+    ) {
+      throw new BadRequestException(
+        `temperatureCelsius must be between ${TELEMETRY_TEMP_MIN_C} and ${TELEMETRY_TEMP_MAX_C} °C`,
+      );
+    }
+
+    const recordedAt = this.validateRecordedAt(dto.recordedAt, dispatch);
     const isExcursion = temp < SAFE_MIN_C || temp > SAFE_MAX_C;
+    const sensorId = dto.sensorId ?? '';
 
     const sample = this.sampleRepo.create({
       deliveryId: dto.deliveryId,
       orderId: dispatch.orderId,
       temperatureCelsius: temp,
-      recordedAt: dto.recordedAt ? new Date(dto.recordedAt) : new Date(),
+      recordedAt,
       source: dto.source ?? 'manual',
+      sensorId,
       isExcursion,
     });
 
-    const saved = await this.sampleRepo.save(sample);
+    let saved: TemperatureSampleEntity;
+    try {
+      saved = await this.sampleRepo.save(sample);
+    } catch (err) {
+      if (!this.isUniqueViolation(err)) throw err;
+      // Same reading already stored (retry or concurrent duplicate): return
+      // the stored sample without changing compliance.
+      const existing = await this.sampleRepo.findOne({
+        where: { deliveryId: dto.deliveryId, sensorId, recordedAt },
+      });
+      if (existing) return existing;
+      throw err;
+    }
+
     await this.recalcCompliance(dto.deliveryId, dispatch.orderId);
     return saved;
+  }
+
+  /**
+   * `recordedAt` drives breach duration, so it must be plausible: not in the
+   * future (allowing for clock drift) and not before the delivery was
+   * dispatched. Late uploads (old but after dispatch) are accepted.
+   */
+  private validateRecordedAt(raw: string | undefined, dispatch: DispatchRecord): Date {
+    const now = Date.now();
+    if (!raw) return new Date(now);
+
+    const recordedAt = new Date(raw);
+    if (Number.isNaN(recordedAt.getTime())) {
+      throw new BadRequestException('recordedAt must be a valid date');
+    }
+    if (recordedAt.getTime() > now + this.maxClockSkewMs) {
+      throw new BadRequestException('recordedAt is in the future');
+    }
+    const dispatchedAt = dispatch.createdAt ? new Date(dispatch.createdAt).getTime() : null;
+    if (dispatchedAt !== null && recordedAt.getTime() < dispatchedAt - this.maxClockSkewMs) {
+      throw new BadRequestException('recordedAt is before the delivery was dispatched');
+    }
+    return recordedAt;
+  }
+
+  private isUniqueViolation(err: unknown): boolean {
+    const e = err as { code?: string; driverError?: { code?: string } } | null;
+    return e?.code === UNIQUE_VIOLATION || e?.driverError?.code === UNIQUE_VIOLATION;
   }
 
   async getTimeline(deliveryId: string): Promise<TemperatureSampleEntity[]> {
