@@ -43,6 +43,14 @@ export class BloodUnitEntity {
   @JoinColumn({ name: 'organization_id' })
   organization: OrganizationEntity;
 
+  /**
+   * Blood bank that registered the unit (QR / soroban flow). Kept alongside
+   * `organizationId` because the on-chain inventory contract addresses banks
+   * by this identifier.
+   */
+  @Column({ name: 'bank_id', type: 'varchar', length: 70, nullable: true })
+  bankId: string | null;
+
   @Column({ name: 'donor_id', nullable: true })
   donorId: string | null;
 
@@ -76,14 +84,6 @@ export class BloodUnitEntity {
   expiresAt: Date;
 
   @Column({
-    name: 'blockchain_unit_id',
-    type: 'bigint',
-    nullable: true,
-    transformer: nullableBigIntTransformer,
-  })
-  blockchainUnitId: number | null;
-
-  @Column({
     name: 'blockchain_tx_hash',
     type: 'varchar',
     length: 128,
@@ -100,10 +100,7 @@ export class BloodUnitEntity {
     name: 'blockchain_unit_id',
     type: 'bigint',
     nullable: true,
-    transformer: {
-      to: (value: number | null | undefined) => value ?? null,
-      from: (value: string | null) => (value === null ? null : Number(value)),
-    },
+    transformer: nullableBigIntTransformer,
   })
   blockchainUnitId: number | null;
 
