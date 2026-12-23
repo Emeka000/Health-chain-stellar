@@ -8,7 +8,8 @@ export class RouteDeviationDetectedEvent {
     public readonly lastKnownLatitude: number,
     public readonly lastKnownLongitude: number,
     public readonly recommendedAction: string | null,
-    public readonly confidenceScore: number,
+    /** null when the rule-based detector did not compute a confidence */
+    public readonly confidenceScore: number | null,
     public readonly telemetryContext: Record<string, unknown>,
   ) {}
 }

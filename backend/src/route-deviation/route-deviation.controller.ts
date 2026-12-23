@@ -59,8 +59,7 @@ export class RouteDeviationController {
     @Body() dto: AcknowledgeDeviationDto,
     @Req() req: { user?: { id?: string } },
   ) {
-    const actorId = req.user?.id;
-    await this.assertNotIncidentRider(id, actorId);
+    const actorId = await this.assertNotIncidentRider(id, req.user?.id);
     return this.service.acknowledgeIncident(id, actorId);
   }
 
@@ -70,9 +69,8 @@ export class RouteDeviationController {
     @Param('id') id: string,
     @Req() req: { user?: { id?: string } },
   ) {
-    const actorId = req.user?.id;
-    await this.assertNotIncidentRider(id, actorId);
-    return this.service.resolveIncident(id);
+    const actorId = await this.assertNotIncidentRider(id, req.user?.id);
+    return this.service.resolveIncident(id, actorId);
   }
 
   @Post('incidents/:id/reclassify')
@@ -100,8 +98,7 @@ export class RouteDeviationController {
     @Body() body: OverrideSeverityDto,
     @Req() req: { user?: { id?: string } },
   ) {
-    const actorId = req.user?.id;
-    await this.assertNotIncidentRider(id, actorId);
+    const actorId = await this.assertNotIncidentRider(id, req.user?.id);
     return this.service.overrideSeverity(
       id,
       body.newSeverity,
@@ -134,21 +131,22 @@ export class RouteDeviationController {
   /**
    * Forbid a caller from acting on an incident where they are the rider on
    * the incident. The actor identity is taken from the JWT (req.user.id),
-   * never from the request body, so it cannot be spoofed.
+   * never from the request body, so it cannot be spoofed. Returns the
+   * narrowed actor id so callers get a `string`, not `string | undefined`.
    */
   private async assertNotIncidentRider(
     incidentId: string,
-    actorId?: string,
-  ): Promise<void> {
+    actorId: string | undefined,
+  ): Promise<string> {
     if (!actorId) {
       throw new ForbiddenException('Authenticated actor is required');
     }
     const incident = await this.service.findIncidentById(incidentId);
-    const riderId = incident?.riderId ?? incident?.rider?.id;
-    if (riderId && riderId === actorId) {
+    if (incident.riderId === actorId) {
       throw new ForbiddenException(
         'Riders cannot act on their own deviation incidents',
       );
     }
+    return actorId;
   }
 }
