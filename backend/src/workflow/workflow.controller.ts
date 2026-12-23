@@ -7,14 +7,7 @@ import {
   Request,
   UseGuards,
 } from '@nestjs/common';
-import {
-  ApiBearerAuth,
-  ApiOperation,
-  ApiProperty,
-  ApiResponse,
-  ApiTags,
-} from '@nestjs/swagger';
-import { IsArray, IsNotEmpty, IsString, IsUUID } from 'class-validator';
+import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 
 import { RequirePermissions } from '../auth/decorators/require-permissions.decorator';
 import { Permission } from '../auth/enums/permission.enum';
@@ -28,21 +21,6 @@ import {
   SettlePaymentDto,
 } from './dto/workflow.dto';
 import { WorkflowOrchestrationService } from './workflow-orchestration.service';
-
-export class AllocateUnitsDto {
-  @ApiProperty({
-    description: 'IDs of the blood units to allocate',
-    type: [String],
-  })
-  @IsArray()
-  @IsUUID('4', { each: true })
-  unitIds: string[];
-
-  @ApiProperty({ description: 'Payment identifier for the allocation' })
-  @IsString()
-  @IsNotEmpty()
-  paymentId: string;
-}
 
 @ApiTags('Workflow')
 @ApiBearerAuth()
