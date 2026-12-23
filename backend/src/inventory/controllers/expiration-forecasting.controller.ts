@@ -4,7 +4,7 @@ import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagg
 import { RequirePermissions } from '../../auth/decorators/require-permissions.decorator';
 import { Permission } from '../../auth/enums/permission.enum';
 
-import { ExpirationForecastingService } from '../services/expiration-forecasting.service';
+import { ExpirationForecastingService } from '../expiration-forecasting.service';
 
 @ApiTags('Inventory')
 @ApiBearerAuth()

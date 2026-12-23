@@ -38,7 +38,7 @@ export class RestockingCampaignService {
 
     const LOW_STOCK_THRESHOLD = 10;
     // Convert ml stock to unit count before comparing against unit thresholds.
-    const availableUnits = stock.availableUnitsCount;
+    const availableUnits = stock.getAvailableUnitCount();
     if (availableUnits <= LOW_STOCK_THRESHOLD) {
       const targetUnits = LOW_STOCK_THRESHOLD * 5;
       const campaign = await this.campaignRepo.save(
@@ -71,7 +71,7 @@ export class RestockingCampaignService {
       where: { bloodBankId: dto.bloodBankId, bloodType: dto.bloodType },
     });
 
-    const availableUnits = stock?.availableUnitsCount ?? 0;
+    const availableUnits = stock?.getAvailableUnitCount() ?? 0;
 
     const campaign = await this.campaignRepo.save(
       this.campaignRepo.create({
