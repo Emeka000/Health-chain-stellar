@@ -4,7 +4,8 @@ import {
   ThrottlerGuard,
   ThrottlerModuleOptions,
   ThrottlerStorage,
-  THROTTLER_OPTIONS,
+  getOptionsToken,
+  getStorageToken,
 } from '@nestjs/throttler';
 
 import type Redis from 'ioredis';
@@ -26,8 +27,8 @@ export class RoleAwareThrottlerGuard extends ThrottlerGuard {
   private readonly logger = new Logger(RoleAwareThrottlerGuard.name);
 
   constructor(
-    @Inject(THROTTLER_OPTIONS) options: ThrottlerModuleOptions,
-    @Inject(ThrottlerStorage) storageService: ThrottlerStorage,
+    @Inject(getOptionsToken()) options: ThrottlerModuleOptions,
+    @Inject(getStorageToken()) storageService: ThrottlerStorage,
     reflector: Reflector,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {
