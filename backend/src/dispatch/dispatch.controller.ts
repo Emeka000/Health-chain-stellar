@@ -17,14 +17,27 @@ import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagg
 import { RequirePermissions } from '../auth/decorators/require-permissions.decorator';
 import { Permission } from '../auth/enums/permission.enum';
 
-import { DispatchService } from './dispatch.service';
+import { DispatchActor, DispatchService } from './dispatch.service';
+import { RiderAssignmentService } from './rider-assignment.service';
 import { CreateDispatchDto, UpdateDispatchDto, CancelDispatchDto } from './dto/dispatch.dto';
 
 @ApiTags('Dispatch')
 @ApiBearerAuth()
 @Controller('dispatch')
 export class DispatchController {
-  constructor(private readonly dispatchService: DispatchService) {}
+  constructor(
+    private readonly dispatchService: DispatchService,
+    private readonly riderAssignmentService: RiderAssignmentService,
+  ) {}
+
+  private toDispatchActor(user: any): DispatchActor {
+    return {
+      id: user.id,
+      organizationId: user.organizationId,
+      role: user.role,
+      riderId: user.riderId,
+    };
+  }
 
   @RequirePermissions(Permission.VIEW_DISPATCH)
   @ApiOperation({ summary: 'Get' })
@@ -39,7 +52,7 @@ export class DispatchController {
   @ApiResponse({ status: 200, description: 'Resource retrieved successfully' })
   @Get('stats')
   getStats() {
-    return this.dispatchService.getDispatchStats();
+    return this.riderAssignmentService.getDispatchStats();
   }
 
   @RequirePermissions(Permission.VIEW_DISPATCH)
@@ -47,7 +60,7 @@ export class DispatchController {
   @ApiResponse({ status: 200, description: 'Resource retrieved successfully' })
   @Get('assignments')
   getAssignments(@Query('orderId') orderId?: string) {
-    return this.dispatchService.getAssignmentLogs(orderId);
+    return this.riderAssignmentService.getAssignmentLogs(orderId);
   }
 
   @RequirePermissions(Permission.VIEW_DISPATCH)
@@ -75,7 +88,7 @@ export class DispatchController {
     @Body('riderId') riderId: string,
     @Req() req: any,
   ) {
-    return this.dispatchService.assignOrder(orderId, riderId, req.user);
+    return this.dispatchService.assignOrder(orderId, riderId, this.toDispatchActor(req.user));
   }
 
   @RequirePermissions(Permission.MANAGE_DISPATCH)
@@ -90,7 +103,11 @@ export class DispatchController {
     if (!req.user?.id) {
       throw new ForbiddenException('Authenticated rider context is required');
     }
-    return this.dispatchService.respondToAssignment(orderId, req.user, accepted);
+    return this.dispatchService.respondToAssignment(
+      orderId,
+      accepted,
+      this.toDispatchActor(req.user),
+    );
   }
 
   @RequirePermissions(Permission.UPDATE_DISPATCH)
