@@ -39,6 +39,7 @@ import { OrganizationReviewQueryDto } from './dto/organization-review-query.dto'
 import { RegisterOrganizationDto } from './dto/register-organization.dto';
 import { RejectOrganizationDto } from './dto/reject-organization.dto';
 import { ReportOrganizationReviewDto } from './dto/report-organization-review.dto';
+import { RevokeVerificationDto } from './dto/revoke-verification.dto';
 import { SearchOrganizationsDto } from './dto/search-organizations.dto';
 import { OrgVerificationLifecycleService } from './services/org-verification-lifecycle.service';
 import { OrganizationsService } from './organizations.service';
@@ -259,7 +260,7 @@ export class OrganizationsController {
     @Body() dto: SuspendOrganizationDto,
     @Req() req: { user: { id: string } },
   ) {
-    return this.lifecycleService.suspend(id, dto, req.user.id);
+    return this.lifecycleService.suspend(id, req.user.id, dto);
   }
 
   @RequirePermissions(Permission.ADMIN_ACCESS)
@@ -271,7 +272,7 @@ export class OrganizationsController {
     @Body() dto: ReinstateOrganizationDto,
     @Req() req: { user: { id: string } },
   ) {
-    return this.lifecycleService.reinstate(id, dto, req.user.id);
+    return this.lifecycleService.reinstate(id, req.user.id, dto);
   }
 
   @RequirePermissions(Permission.ADMIN_ACCESS)
@@ -283,7 +284,7 @@ export class OrganizationsController {
     @Body() dto: UnverifyOrganizationDto,
     @Req() req: { user: { id: string } },
   ) {
-    return this.lifecycleService.unverify(id, dto, req.user.id);
+    return this.lifecycleService.unverify(id, req.user.id, dto);
   }
 
   @Public()
@@ -295,6 +296,6 @@ export class OrganizationsController {
     @Body() dto: ReapplyOrganizationDto,
     @Req() req: { user: { id: string } },
   ) {
-    return this.lifecycleService.reapply(id, dto, req.user.id);
+    return this.lifecycleService.reapply(id, { id: req.user.id }, dto);
   }
 }

@@ -1,9 +1,12 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 
+import Redis from 'ioredis';
 import { Repository, LessThanOrEqual, MoreThanOrEqual } from 'typeorm';
 
+import { runSingletonJob } from '../../common/utils/singleton-job.util';
+import { REDIS_CLIENT } from '../../redis/redis.constants';
 import { NotificationChannel } from '../../notifications/enums/notification-channel.enum';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { AlertPreferenceEntity } from '../entities/alert-preference.entity';
@@ -36,6 +39,8 @@ export interface ResolveAlertParams {
   resolvedBy: string;
 }
 
+const INVENTORY_ALERT_LOCK_TTL_MS = 60 * 60 * 1000;
+
 @Injectable()
 export class InventoryAlertService {
   private readonly logger = new Logger(InventoryAlertService.name);
@@ -48,6 +53,7 @@ export class InventoryAlertService {
     @InjectRepository(InventoryStockEntity)
     private readonly inventoryRepository: Repository<InventoryStockEntity>,
     private readonly notificationsService: NotificationsService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
   async createAlert(params: CreateAlertParams): Promise<InventoryAlertEntity> {
@@ -242,6 +248,16 @@ export class InventoryAlertService {
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
   async checkLowStockAlerts(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'inventory-low-stock-alerts',
+      INVENTORY_ALERT_LOCK_TTL_MS,
+      () => this.executeLowStockAlerts(),
+    );
+  }
+
+  private async executeLowStockAlerts(): Promise<void> {
     this.logger.log('Running low stock alert check...');
 
     const preferences = await this.preferenceRepository.find();
@@ -261,7 +277,7 @@ export class InventoryAlertService {
       }
 
       // Convert ml stock to unit count before comparing against unit thresholds.
-      const availableUnits = item.availableUnitsCount;
+      const availableUnits = item.getAvailableUnitCount();
 
       if (availableUnits <= criticalThreshold) {
         await this.createAlert({
@@ -291,6 +307,16 @@ export class InventoryAlertService {
 
   @Cron(CronExpression.EVERY_DAY_AT_1AM)
   async checkExpiringUnits(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'inventory-expiring-units',
+      INVENTORY_ALERT_LOCK_TTL_MS,
+      () => this.executeExpiringUnitsCheck(),
+    );
+  }
+
+  private async executeExpiringUnitsCheck(): Promise<void> {
     this.logger.log('Running expiring units check...');
 
     const preferences = await this.preferenceRepository.find();
@@ -305,6 +331,16 @@ export class InventoryAlertService {
 
   @Cron(CronExpression.EVERY_DAY_AT_2AM)
   async autoMarkExpiredUnits(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'inventory-auto-mark-expired',
+      INVENTORY_ALERT_LOCK_TTL_MS,
+      () => this.executeAutoMarkExpiredUnits(),
+    );
+  }
+
+  private async executeAutoMarkExpiredUnits(): Promise<void> {
     this.logger.log('Running auto-mark expired units...');
 
     // This would need to update blood units status

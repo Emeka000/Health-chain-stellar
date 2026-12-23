@@ -12,7 +12,8 @@ import {
   GetAvailabilityResponseDto,
 } from '../dto/get-availability.dto';
 import { DispatchRecord, DispatchStatus } from '../../dispatch/entities/dispatch-record.entity';
-import { RiderEntity, RiderStatus } from '../../riders/entities/rider.entity';
+import { RiderEntity } from '../../riders/entities/rider.entity';
+import { RiderStatus } from '../../riders/enums/rider-status.enum';
 import { OrderEntity, OrderStatus } from '../../orders/entities/order.entity';
 import { EscalationTier } from '../../escalation/enums/escalation-tier.enum';
 

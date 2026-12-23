@@ -59,6 +59,7 @@ import {
 
 import { BlockchainEvent } from './entities/blockchain-event.entity';
 import { CONTRACT_EVENT_SCHEMA_VERSION } from './event-schema-version';
+import { BloodStatus } from '../blood-units/enums/blood-status.enum';
 import {
   ContractError,
   TemperatureThreshold,
@@ -87,6 +88,22 @@ interface ContractClientOptions {
 // Stellar SDK's StrKey decoder.
 const STELLAR_CONTRACT_ID_PATTERN = /^C[A-Z2-7]{55}$/;
 const STELLAR_SECRET_KEY_PATTERN = /^S[A-Z2-7]{55}$/;
+const UINT64_MAX = (1n << 64n) - 1n;
+
+const CONTRACT_STATUS_BY_BLOOD_STATUS: Record<
+  BloodStatus,
+  InventoryBloodStatus | null
+> = {
+  [BloodStatus.AVAILABLE]: InventoryBloodStatus.Available,
+  [BloodStatus.RESERVED]: InventoryBloodStatus.Reserved,
+  [BloodStatus.IN_TRANSIT]: InventoryBloodStatus.InTransit,
+  [BloodStatus.IN_TRANSFER]: null,
+  [BloodStatus.DELIVERED]: InventoryBloodStatus.Delivered,
+  [BloodStatus.EXPIRED]: InventoryBloodStatus.Expired,
+  [BloodStatus.QUARANTINED]: InventoryBloodStatus.Compromised,
+  [BloodStatus.DISCARDED]: InventoryBloodStatus.Disposed,
+  [BloodStatus.PROCESSING]: null,
+};
 
 @Injectable()
 export class SorobanService implements OnModuleInit {
@@ -556,6 +573,56 @@ export class SorobanService implements OnModuleInit {
     });
   }
 
+  async recordStatusChange(params: {
+    unitId: string | number;
+    previousStatus: BloodStatus;
+    newStatus: BloodStatus;
+    changedBy: string | null;
+  }): Promise<string> {
+    this.requireClient(this.inventoryClient, 'inventory');
+
+    const unitId = this.parseUnsignedInteger(params.unitId, 'blood unit ID');
+    const newStatus = CONTRACT_STATUS_BY_BLOOD_STATUS[params.newStatus];
+    if (newStatus === null) {
+      throw new Error(
+        `Blood status ${params.newStatus} is not supported by the inventory contract`,
+      );
+    }
+
+    return this.executeWithRetry(async () => {
+      const transactionHash = await this.inventoryClient!.update_status({
+        unitId,
+        newStatus,
+        authorizedBy: params.changedBy ?? '',
+        reason: `Status changed from ${params.previousStatus} to ${params.newStatus}`,
+      });
+
+      await this.saveEvent({
+        eventType: 'blood_status_changed',
+        transactionHash,
+        data: params,
+      });
+
+      return transactionHash;
+    });
+  }
+
+  async getPaymentIdByRequest(requestId: string): Promise<bigint | null> {
+    if (!this.paymentsClient) {
+      return null;
+    }
+    const parsedRequestId = this.parseUnsignedInteger(
+      requestId,
+      'payment request ID',
+    );
+
+    return this.executeWithRetry(async () => {
+      const payment =
+        await this.paymentsClient!.get_payment_by_request(parsedRequestId);
+      return payment.paymentId;
+    });
+  }
+
   // ── Organization verification ──────────────────────────────────────────────
 
   /**
@@ -734,6 +801,23 @@ export class SorobanService implements OnModuleInit {
         `Check that ${name.toUpperCase()}_CONTRACT_ID and SOROBAN_SECRET_KEY are set.`,
       );
     }
+  }
+
+  private parseUnsignedInteger(value: string | number, label: string): bigint {
+    if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+      throw new Error(`${label} must be a safe integer`);
+    }
+
+    const stringValue = String(value);
+    if (!/^(0|[1-9]\d*)$/.test(stringValue)) {
+      throw new Error(`${label} must be an unsigned integer`);
+    }
+
+    const parsed = BigInt(stringValue);
+    if (parsed > UINT64_MAX) {
+      throw new Error(`${label} exceeds the maximum u64 value`);
+    }
+    return parsed;
   }
 
   private async saveEvent(params: {

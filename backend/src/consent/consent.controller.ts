@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Post } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 
 import { RequirePermissions } from '../auth/decorators/require-permissions.decorator';
@@ -37,6 +37,17 @@ export class ConsentController {
     return this.consentService.recordConsent({
       participantId: userId,
       consentSource: dto.consentSource,
+    });
+  }
+
+  /** Withdraw the authenticated caller's own active consent. */
+  @ApiOperation({ summary: 'Withdraw consent' })
+  @ApiResponse({ status: 200, description: 'Consent withdrawn successfully' })
+  @Delete()
+  withdrawConsent(@User('id') userId: string, @User('role') role: string) {
+    return this.consentService.withdrawConsent({
+      participantId: userId,
+      actorRole: role,
     });
   }
 

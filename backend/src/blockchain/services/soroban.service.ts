@@ -167,7 +167,7 @@ export class SorobanService {
     idempotencyKey: string,
   ): Promise<string | null> {
     const storedJobId =
-      await this.idempotencyService.getIdempotencyKey(idempotencyKey);
+      await this.idempotencyService.getIdempotencyValue(idempotencyKey);
 
     if (!storedJobId) {
       return null;
@@ -317,6 +317,28 @@ export class SorobanService {
     return this.idempotencyService.checkAndSetIdempotencyKey(
       `callback:${eventId}`,
     );
+  }
+
+  async claimCallbackProcessing(eventId: string): Promise<boolean> {
+    return this.checkAndSetCallbackIdempotency(eventId);
+  }
+
+  async isCallbackProcessed(eventId: string): Promise<boolean> {
+    const value = await this.idempotencyService.getIdempotencyValue(
+      `callback:${eventId}`,
+    );
+    return value === 'processed';
+  }
+
+  async markCallbackProcessed(eventId: string): Promise<void> {
+    await this.idempotencyService.setIdempotencyKey(
+      `callback:${eventId}`,
+      'processed',
+    );
+  }
+
+  async releaseCallbackClaim(eventId: string): Promise<void> {
+    await this.idempotencyService.clearIdempotencyKey(`callback:${eventId}`);
   }
 
   /**

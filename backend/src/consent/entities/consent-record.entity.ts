@@ -22,6 +22,10 @@ import { ConsentTermEntity } from './consent-term.entity';
 @Index('IDX_CONSENT_RECORDS_PARTICIPANT', ['participantId'])
 @Index('IDX_CONSENT_RECORDS_TERM', ['consentTermId'])
 @Index('IDX_CONSENT_RECORDS_ACTIVE', ['participantId', 'isActive'])
+@Index('UQ_CONSENT_RECORDS_ONE_ACTIVE_PER_PARTICIPANT', ['participantId'], {
+  unique: true,
+  where: '"is_active" = true',
+})
 export class ConsentRecordEntity {
   @PrimaryGeneratedColumn('uuid')
   id: string;

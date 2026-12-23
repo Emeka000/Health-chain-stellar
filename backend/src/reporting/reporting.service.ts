@@ -1,4 +1,9 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
 import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository, SelectQueryBuilder } from 'typeorm';
 import * as ExcelJS from 'exceljs';
@@ -8,15 +13,27 @@ import { BloodUnit } from '../blood-units/entities/blood-unit.entity';
 import { OrderEntity } from '../orders/entities/order.entity';
 import { DisputeEntity } from '../disputes/entities/dispute.entity';
 import { OrganizationEntity } from '../organizations/entities/organization.entity';
-import { BloodRequest as BloodRequestEntity } from '../blood-requests/entities/blood-request.entity';
+import { BloodRequestEntity } from '../blood-requests/entities/blood-request.entity';
 import { PaginationUtil, PaginatedResponse } from '../common/pagination';
 
 import { ReportingQueryDto } from './dto/reporting-query.dto';
+import { ReportViewMetadataEntity } from './entities/report-view-metadata.entity';
 import {
   ReportViewRefreshService,
   MaterializedViewName,
+  MATERIALIZED_VIEWS,
   ViewFreshnessInfo,
 } from './report-view-refresh.service';
+
+/** Views that back the summary endpoint's materialized path. */
+const SUMMARY_VIEWS: MaterializedViewName[] = [
+  'mv_daily_order_summary',
+  'mv_blood_unit_inventory',
+  'mv_daily_dispute_summary',
+];
+
+/** Maximum rows exported per domain sheet. */
+const MAX_EXPORT_ROWS = 10_000;
 
 // ---------------------------------------------------------------------------
 // Legacy interface kept for backward compatibility with existing callers
@@ -258,7 +275,90 @@ export class ReportingService {
       pageParams,
     );
 
-    return PaginationUtil.createResponse(rows, total, page, pageSize);
+    return PaginationUtil.createResponse(rows, page, pageSize, total);
+  }
+
+  /**
+   * Blood unit inventory snapshot from mv_blood_unit_inventory.
+   * The view is not tenant-scoped, so organisation-scoped actors are refused
+   * rather than shown cross-organisation counts.
+   */
+  async getBloodUnitInventory(
+    bloodType?: string,
+    status?: string,
+    actor?: { role?: string; organizationId?: string | null },
+  ): Promise<BloodUnitInventoryRow[]> {
+    if (this.isScopedActor(actor)) {
+      throw new ForbiddenException(
+        'Blood unit inventory is not available to organisation-scoped accounts',
+      );
+    }
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (bloodType) {
+      params.push(bloodType);
+      conditions.push('blood_type = $' + params.length);
+    }
+    if (status) {
+      params.push(status);
+      conditions.push('status = $' + params.length);
+    }
+
+    const whereClause = conditions.length
+      ? 'WHERE ' + conditions.join(' AND ')
+      : '';
+
+    const rows: BloodUnitInventoryRow[] = await this.dataSource.query(
+      [
+        'SELECT',
+        '  blood_type      AS "bloodType",',
+        '  status,',
+        '  unit_count      AS "unitCount",',
+        '  total_volume_ml AS "totalVolumeMl",',
+        '  earliest_expiry AS "earliestExpiry",',
+        '  latest_intake   AS "latestIntake"',
+        'FROM mv_blood_unit_inventory',
+        whereClause,
+        'ORDER BY blood_type, status',
+      ].join(' '),
+      params,
+    );
+
+    // COUNT and SUM come back from Postgres as bigint/numeric strings.
+    return rows.map((row) => ({
+      ...row,
+      unitCount: Number(row.unitCount),
+      totalVolumeMl: Number(row.totalVolumeMl),
+    }));
+  }
+
+  /**
+   * Freshness metadata for all materialized views.
+   */
+  async getViewFreshness(): Promise<ViewFreshnessInfo[]> {
+    return this.refreshService.getFreshnessInfo();
+  }
+
+  /**
+   * Refresh a single materialized view. The name is checked against the
+   * allow-list because it is interpolated into the REFRESH statement.
+   */
+  async triggerViewRefresh(
+    viewName: MaterializedViewName,
+  ): Promise<ReportViewMetadataEntity> {
+    if (!MATERIALIZED_VIEWS.includes(viewName)) {
+      throw new BadRequestException(`Unknown materialized view: ${viewName}`);
+    }
+    return this.refreshService.refreshView(viewName);
+  }
+
+  /**
+   * Refresh every materialized view sequentially.
+   */
+  async triggerAllViewRefresh(): Promise<ReportViewMetadataEntity[]> {
+    return this.refreshService.refreshAll();
   }
 
   // ── Internal helpers ──────────────────────────────────────────────────────
@@ -447,7 +547,7 @@ export class ReportingService {
   ): Promise<PaginatedResponse<unknown>> {
     const skip = PaginationUtil.calculateSkip(page, pageSize);
     const [items, total] = await qb.skip(skip).take(pageSize).getManyAndCount();
-    return PaginationUtil.createResponse(items, total, page, pageSize);
+    return PaginationUtil.createResponse(items, page, pageSize, total);
   }
 
   private async getSummaryFromMaterialized(): Promise<ReportSummaryResult> {
@@ -463,15 +563,13 @@ export class ReportingService {
       ),
     ]);
 
-    const freshness = await this.refreshService.getViewFreshness([
-      'mv_daily_order_summary',
-      'mv_blood_unit_inventory',
-      'mv_daily_dispute_summary',
-    ]);
+    const freshness = (await this.refreshService.getFreshnessInfo()).filter(
+      (info) => SUMMARY_VIEWS.includes(info.viewName as MaterializedViewName),
+    );
 
     const oldest = freshness.reduce<Date | null>((acc, info) => {
-      if (!info.lastRefreshedAt) return acc;
-      if (!acc || info.lastRefreshedAt < acc) return info.lastRefreshedAt;
+      if (!info.lastRefreshed) return acc;
+      if (!acc || info.lastRefreshed < acc) return info.lastRefreshed;
       return acc;
     }, null);
 
@@ -491,10 +589,10 @@ export class ReportingService {
     actor?: { role?: string; organizationId?: string | null },
   ): Promise<ReportSummaryResult> {
     const [donors, units, orders, disputes] = await Promise.all([
-      this.queryDonorsPaginated(filters, 1, 1, actor).then((r) => r.total),
-      this.queryUnitsPaginated(filters, 1, 1, actor).then((r) => r.total),
-      this.queryOrdersPaginated(filters, 1, 1, actor).then((r) => r.total),
-      this.queryDisputesPaginated(filters, 1, 1, actor).then((r) => r.total),
+      this.queryDonorsPaginated(filters, 1, 1, actor).then((r) => r.pagination.totalCount),
+      this.queryUnitsPaginated(filters, 1, 1, actor).then((r) => r.pagination.totalCount),
+      this.queryOrdersPaginated(filters, 1, 1, actor).then((r) => r.pagination.totalCount),
+      this.queryDisputesPaginated(filters, 1, 1, actor).then((r) => r.pagination.totalCount),
     ]);
 
     return {
@@ -508,23 +606,33 @@ export class ReportingService {
   }
 
   /**
-   * Export a report to an Excel buffer.
+   * Export the filtered domains to an Excel workbook, one sheet per domain,
+   * capped at MAX_EXPORT_ROWS rows per domain.
    */
   async exportToExcel(
-    rows: Record<string, unknown>[],
-    sheetName = 'Report',
+    filters: ReportingFilterDto | ReportingQueryDto,
+    actor?: { role?: string; organizationId?: string | null },
   ): Promise<Buffer> {
-    const workbook = new ExcelJS.Workbook();
-    const sheet = workbook.addWorksheet(sheetName);
+    const results = await this.search(
+      { ...filters, page: 1, pageSize: MAX_EXPORT_ROWS },
+      actor,
+    );
 
-    if (rows.length > 0) {
-      const columns = Object.keys(rows[0]).map((key) => ({
-        header: key,
-        key,
-        width: 20,
-      }));
-      sheet.columns = columns;
-      rows.forEach((row) => sheet.addRow(row));
+    const workbook = new ExcelJS.Workbook();
+    for (const [domain, result] of Object.entries(results)) {
+      const sheet = workbook.addWorksheet(domain);
+      const rows = (result as PaginatedResponse<Record<string, unknown>>).data;
+      if (rows.length === 0) continue;
+
+      const keys = Object.keys(rows[0]);
+      sheet.columns = keys.map((key) => ({ header: key, key, width: 20 }));
+      rows.forEach((row) => {
+        sheet.addRow(
+          Object.fromEntries(
+            keys.map((key) => [key, this.toExcelCell(row[key])]),
+          ),
+        );
+      });
     }
 
     const buffer = await workbook.xlsx.writeBuffer();
@@ -532,12 +640,25 @@ export class ReportingService {
   }
 
   /**
-   * Refresh all reporting materialized views.
+   * Refresh the given materialized views, or all of them when none are given.
    */
   async refreshMaterializedViews(
     views?: MaterializedViewName[],
   ): Promise<ViewFreshnessInfo[]> {
-    await this.refreshService.refreshViews(views);
-    return this.refreshService.getViewFreshness(views);
+    if (views?.length) {
+      for (const view of views) {
+        await this.triggerViewRefresh(view);
+      }
+    } else {
+      await this.triggerAllViewRefresh();
+    }
+    return this.getViewFreshness();
+  }
+
+  private toExcelCell(value: unknown): unknown {
+    if (value === null || value === undefined || value instanceof Date) {
+      return value;
+    }
+    return typeof value === 'object' ? JSON.stringify(value) : value;
   }
 }

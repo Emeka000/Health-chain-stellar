@@ -88,6 +88,10 @@ export enum Permission {
   // ── Blood Requests ──────────────────────────────────────────────────
   VIEW_BLOOD_REQUESTS = 'view:blood-requests',
 
+  // ── Delivery Proofs ─────────────────────────────────────────────────
+  DELIVERY_PROOF_CREATE = 'create:delivery-proof',
+  DELIVERY_PROOF_READ = 'view:delivery-proof',
+
   // ── Incident Reviews ────────────────────────────────────────────────
   CREATE_INCIDENT_REVIEW = 'create:incident-review',
   VIEW_INCIDENT_REVIEWS = 'view:incident-reviews',
