@@ -12,6 +12,7 @@ import { IdempotencyService } from '../services/idempotency.service';
 import { QueueMetricsService } from '../services/queue-metrics.service';
 import { SorobanService } from '../services/soroban.service';
 import { SorobanTxJob } from '../types/soroban-tx.types';
+import { SorobanService as SorobanRpcService } from '../../soroban/soroban.service';
 
 describe('SorobanService', () => {
   let service: SorobanService;
@@ -26,6 +27,9 @@ describe('SorobanService', () => {
   };
   let mockIdempotencyService: {
     checkAndSetIdempotencyKey: jest.Mock;
+    getIdempotencyValue: jest.Mock;
+    setIdempotencyKey: jest.Mock;
+    clearIdempotencyKey: jest.Mock;
   };
   let mockDeduplicationPlugin: {
     checkAndSetJobDedup: jest.Mock;
@@ -61,6 +65,9 @@ describe('SorobanService', () => {
 
     mockIdempotencyService = {
       checkAndSetIdempotencyKey: jest.fn().mockResolvedValue(true),
+      getIdempotencyValue: jest.fn().mockResolvedValue(null),
+      setIdempotencyKey: jest.fn().mockResolvedValue(undefined),
+      clearIdempotencyKey: jest.fn().mockResolvedValue(undefined),
     };
 
     mockDeduplicationPlugin = {
@@ -128,6 +135,7 @@ describe('SorobanService', () => {
           provide: getRepositoryToken(OnChainTxStateEntity),
           useValue: { findOne: jest.fn().mockResolvedValue(null), create: jest.fn((d: unknown) => d), save: jest.fn() },
         },
+        { provide: SorobanRpcService, useValue: {} },
       ],
     }).compile();
 
@@ -154,15 +162,15 @@ describe('SorobanService', () => {
     });
 
     it('should reject duplicate submissions', async () => {
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        false,
-      );
-
       const job: SorobanTxJob = {
         contractMethod: 'register_blood',
         args: [],
         idempotencyKey: 'duplicate-key',
       };
+      mockIdempotencyService.getIdempotencyValue.mockResolvedValueOnce(
+        'duplicate-key',
+      );
+      mockTxQueue.getJob.mockResolvedValueOnce({ id: 'duplicate-key' });
 
       await expect(service.submitTransaction(job)).rejects.toThrow(
         'Duplicate submission',
@@ -255,14 +263,11 @@ describe('SorobanService', () => {
         idempotencyKey,
       };
 
-      // First call succeeds
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        true,
-      );
-      // Second call fails (duplicate)
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        false,
-      );
+      mockIdempotencyService.getIdempotencyValue
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(idempotencyKey);
+      mockTxQueue.getJob.mockResolvedValueOnce({ id: idempotencyKey });
+      mockDeduplicationPlugin.checkAndSetJobDedup.mockResolvedValueOnce(true);
 
       const result1 = await service.submitTransaction(job);
       expect(result1).toBe(idempotencyKey);
@@ -492,25 +497,20 @@ describe('SorobanService', () => {
         idempotencyKey,
       };
 
-      // First submission succeeds
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        true,
-      );
+      mockIdempotencyService.getIdempotencyValue
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(idempotencyKey);
+      mockTxQueue.getJob.mockResolvedValueOnce({ id: idempotencyKey });
       const jobId1 = await service.submitTransaction(job);
       expect(jobId1).toBe(idempotencyKey);
 
-      // Duplicate submission fails
-      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
-        false,
-      );
       await expect(service.submitTransaction(job)).rejects.toThrow(
         'Duplicate submission',
       );
 
-      // Verify idempotency service was called
-      expect(
-        mockIdempotencyService.checkAndSetIdempotencyKey,
-      ).toHaveBeenCalledWith(idempotencyKey);
+      expect(mockIdempotencyService.getIdempotencyValue).toHaveBeenCalledWith(
+        idempotencyKey,
+      );
     });
 
     it('should expose queue metrics for admin monitoring', async () => {
@@ -541,6 +541,47 @@ describe('SorobanService', () => {
       expect(
         mockIdempotencyService.checkAndSetIdempotencyKey,
       ).toHaveBeenCalledWith('callback:evt-1');
+    });
+
+    it('claims callbacks atomically', async () => {
+      mockIdempotencyService.checkAndSetIdempotencyKey.mockResolvedValueOnce(
+        true,
+      );
+
+      await expect(service.claimCallbackProcessing('evt-2')).resolves.toBe(
+        true,
+      );
+      expect(
+        mockIdempotencyService.checkAndSetIdempotencyKey,
+      ).toHaveBeenCalledWith('callback:evt-2');
+    });
+
+    it('reports callbacks processed only after the claim is marked', async () => {
+      mockIdempotencyService.getIdempotencyValue.mockResolvedValueOnce(
+        'processed',
+      );
+
+      await expect(service.isCallbackProcessed('evt-3')).resolves.toBe(true);
+      expect(mockIdempotencyService.getIdempotencyValue).toHaveBeenCalledWith(
+        'callback:evt-3',
+      );
+    });
+
+    it('marks callbacks processed with a durable idempotency value', async () => {
+      await service.markCallbackProcessed('evt-4');
+
+      expect(mockIdempotencyService.setIdempotencyKey).toHaveBeenCalledWith(
+        'callback:evt-4',
+        'processed',
+      );
+    });
+
+    it('releases a callback claim after processing fails', async () => {
+      await service.releaseCallbackClaim('evt-5');
+
+      expect(mockIdempotencyService.clearIdempotencyKey).toHaveBeenCalledWith(
+        'callback:evt-5',
+      );
     });
 
     it('should process webhook callback without error', async () => {
