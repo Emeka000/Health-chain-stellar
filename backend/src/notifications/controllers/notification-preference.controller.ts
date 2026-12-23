@@ -11,21 +11,8 @@ import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagg
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { NotificationPreferenceService } from '../services/notification-preference.service';
-import {
-  NotificationChannel,
-  NotificationCategory,
-  EmergencyTier,
-} from '../entities/notification-preference.entity';
 import { SecurityEventLoggerService, SecurityEventType } from '../../user-activity/security-event-logger.service';
-
-class SetPreferenceDto {
-  category: NotificationCategory;
-  channels: NotificationChannel[];
-  quietHoursEnabled?: boolean;
-  quietHoursStart?: string;
-  quietHoursEnd?: string;
-  emergencyBypassTier?: EmergencyTier;
-}
+import { SetPreferenceDto } from '../dto/set-preference.dto';
 
 @ApiTags('Notifications')
 @ApiBearerAuth()

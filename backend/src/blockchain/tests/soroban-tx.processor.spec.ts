@@ -275,3 +275,56 @@ describe('SorobanTxProcessor', () => {
     });
   });
 });
+
+describe('SorobanTxProcessor.onFailed', () => {
+  const sorobanService = { clearIdempotencyKey: jest.fn() };
+  let processor: SorobanTxProcessor;
+
+  const makeJob = (attemptsMade: number): any => ({
+    id: 'job-fail',
+    attemptsMade,
+    opts: { attempts: 3 },
+    data: {
+      contractMethod: 'register_blood',
+      args: [],
+      idempotencyKey: 'fail-key',
+    } as SorobanTxJob,
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    sorobanService.clearIdempotencyKey.mockResolvedValue(undefined);
+    processor = new SorobanTxProcessor(
+      mockQueueMetricsService as any,
+      {} as any,
+      sorobanService as any,
+    );
+  });
+
+  it('is registered as a BullMQ worker "failed" listener', () => {
+    const target = SorobanTxProcessor.prototype.onFailed;
+    const registered = Reflect.getMetadataKeys(target).some(
+      (key) => Reflect.getMetadata(key, target)?.eventName === 'failed',
+    );
+    expect(registered).toBe(true);
+  });
+
+  it('alerts admins and releases the idempotency key on terminal failure', async () => {
+    const alertSpy = jest.spyOn(processor as any, 'alertAdmins');
+    const error = new Error('permanent');
+
+    await processor.onFailed(makeJob(3), error);
+
+    expect(alertSpy).toHaveBeenCalledWith('job-fail', error);
+    expect(sorobanService.clearIdempotencyKey).toHaveBeenCalledWith('fail-key');
+  });
+
+  it('does nothing while retries remain', async () => {
+    const alertSpy = jest.spyOn(processor as any, 'alertAdmins');
+
+    await processor.onFailed(makeJob(1), new Error('transient'));
+
+    expect(alertSpy).not.toHaveBeenCalled();
+    expect(sorobanService.clearIdempotencyKey).not.toHaveBeenCalled();
+  });
+});

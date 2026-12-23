@@ -1,4 +1,4 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -80,7 +80,14 @@ export class SorobanTxProcessor extends WorkerHost {
    * Called by BullMQ when a job exhausts its attempts and is moved to the DLQ.
    * Releases the idempotency key so the transaction can be resubmitted.
    */
-  async onFailed(job: Job<SorobanTxJob>, error: Error): Promise<void> {
+  @OnWorkerEvent('failed')
+  async onFailed(
+    job: Job<SorobanTxJob> | undefined,
+    error: Error,
+  ): Promise<void> {
+    if (!job) {
+      return;
+    }
     const maxAttempts = job.opts.attempts ?? 1;
     const isTerminal = job.attemptsMade >= maxAttempts;
     if (!isTerminal) {

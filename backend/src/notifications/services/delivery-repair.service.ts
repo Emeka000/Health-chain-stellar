@@ -85,6 +85,11 @@ export class DeliveryRepairService {
           backoff: { type: 'exponential', delay: 3000 },
           // Deduplicate: if a job for this notification is already queued, skip
           jobId: `repair:${notification.id}:${notification.channel}`,
+          // Remove the job once it finishes, so the same repair jobId can be
+          // added again later. Otherwise a finished job stays in Redis and
+          // BullMQ silently ignores every later add with that id.
+          removeOnComplete: true,
+          removeOnFail: true,
         });
 
         this.logger.log(
