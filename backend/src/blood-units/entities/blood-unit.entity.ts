@@ -9,7 +9,7 @@ import {
   UpdateDateColumn,
 } from 'typeorm';
 import { BloodType, BloodComponent, BloodUnitStatus } from '../enums/blood-unit.enum';
-import { Organization } from '../../organizations/entities/organization.entity';
+import { OrganizationEntity } from '../../organizations/entities/organization.entity';
 import { Donor } from '../../donors/entities/donor.entity';
 
 @Entity('blood_units')
@@ -26,9 +26,9 @@ export class BloodUnitEntity {
   @Column({ name: 'organization_id' })
   organizationId: string;
 
-  @ManyToOne(() => Organization, { onDelete: 'CASCADE' })
+  @ManyToOne(() => OrganizationEntity, { onDelete: 'CASCADE' })
   @JoinColumn({ name: 'organization_id' })
-  organization: Organization;
+  organization: OrganizationEntity;
 
   @Column({ name: 'donor_id', nullable: true })
   donorId: string | null;
