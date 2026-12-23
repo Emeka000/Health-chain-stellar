@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BloodMatchingController } from './blood-matching.controller';
 import { BloodMatchingService } from '../services/blood-matching.service';
 import { BloodType } from '../../blood-requests/entities/blood-request.entity';
-import { UrgencyLevel } from '../../blood-requests/entities/blood-request.entity';
+import { UrgencyLevel } from '../../blood-requests/enums/urgency-level.enum';
 
 describe('BloodMatchingController', () => {
   let controller: BloodMatchingController;

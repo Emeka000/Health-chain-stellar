@@ -26,20 +26,39 @@ import { SessionStatusService } from './session-status.service';
 /**
  * Authenticated socket with user context attached
  */
+export interface WsJwtPayload {
+  sub?: string;
+  userId?: string;
+  organizationId?: string | null;
+  hospitalId?: string | null;
+  tenantId?: string | null;
+  email?: string;
+  role?: string;
+  roles?: string[];
+  permissions?: string[];
+  iat?: number;
+  exp?: number;
+  sid?: string;
+  aud?: string | string[];
+  purpose?: string;
+}
+
+export interface WsAuthenticatedUser {
+  userId?: string;
+  tenantId?: string | null;
+  organizationId?: string | null;
+  email?: string;
+  role?: string;
+  roles?: string[];
+  permissions?: string[];
+  iat?: number;
+  exp?: number;
+  sid?: string;
+  keyid?: string;
+}
+
 export interface AuthenticatedSocket extends Socket {
-  user?: {
-    userId: string;
-    tenantId?: string | null;
-    organizationId?: string | null;
-    email?: string;
-    role?: string;
-    roles?: string[];
-    permissions?: string[];
-    iat: number;
-    exp: number;
-    sid?: string;
-    keyid?: string;
-  };
+  user?: WsAuthenticatedUser;
   data: {
     userId?: string;
     tenantId?: string | null;
@@ -122,7 +141,7 @@ export class WsAuthService {
         // ─────────────────────────────────────────────────────────────────────
         // 2. VERIFY JWT SIGNATURE & CLAIMS (EXACT HTTP PARITY)
         // ─────────────────────────────────────────────────────────────────────
-        let decoded: AuthenticatedSocket['user'];
+        let decoded: WsAuthenticatedUser | undefined;
 
         try {
           decoded = await this.verifyToken(token);
@@ -132,6 +151,16 @@ export class WsAuthService {
             socketId: socket.id,
             ip: socket.handshake.address,
             error: (error as Error).message,
+            tokenPreview: token.substring(0, 20),
+          });
+          return next(err);
+        }
+
+        if (!decoded) {
+          const err = new Error('Invalid or expired token: empty payload');
+          await this.auditEvent(SecurityEventType.WS_INVALID_TOKEN, {
+            socketId: socket.id,
+            ip: socket.handshake.address,
             tokenPreview: token.substring(0, 20),
           });
           return next(err);
@@ -251,7 +280,7 @@ export class WsAuthService {
    *
    * @throws Error if token is invalid, expired, or claims are missing
    */
-  private async verifyToken(token: string): Promise<AuthenticatedSocket['user']> {
+  private async verifyToken(token: string): Promise<WsAuthenticatedUser> {
     // Decode without verification first to get header info
     const decodedHeader = this.jwtService.decode(token, { complete: true }) as any;
 
@@ -269,9 +298,12 @@ export class WsAuthService {
     }
 
     // Verify with resolved secret (throws if invalid or expired)
-    const payload = this.jwtService.verify<any>(token, {
+    const payload = this.jwtService.verify<WsJwtPayload>(token, {
       secret,
     });
+    if (!payload || typeof payload !== 'object') {
+      throw new Error('Invalid token payload');
+    }
 
     // Additional expiry check (should be redundant with jwt.verify, but explicit)
     if (payload.exp && payload.exp * 1000 < Date.now()) {

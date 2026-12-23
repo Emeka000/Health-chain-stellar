@@ -5,6 +5,7 @@ import { IdempotencyService } from '../services/idempotency.service';
 import { JobDeduplicationPlugin } from '../plugins/job-deduplication.plugin';
 import { ConfirmationService } from '../services/confirmation.service';
 import { QueueMetricsService } from '../services/queue-metrics.service';
+import { SorobanService as SorobanRpcService } from '../../soroban/soroban.service';
 
 describe('DLQ Replay', () => {
   let service: SorobanService;
@@ -27,6 +28,8 @@ describe('DLQ Replay', () => {
 
     mockIdempotencyService = {
       checkAndSetIdempotencyKey: jest.fn(),
+      getIdempotencyValue: jest.fn().mockResolvedValue(null),
+      setIdempotencyKey: jest.fn().mockResolvedValue(undefined),
       clearIdempotencyKey: jest.fn(),
     };
 
@@ -67,6 +70,7 @@ describe('DLQ Replay', () => {
             }),
           },
         },
+        { provide: SorobanRpcService, useValue: {} },
       ],
     }).compile();
 

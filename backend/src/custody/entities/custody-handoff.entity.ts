@@ -1,4 +1,5 @@
 import { Entity, Column, Index } from 'typeorm';
+
 import { BaseEntity } from '../../common/entities/base.entity';
 import { CustodyActor, CustodyChainStatus, CustodyHandoffStatus } from '../enums/custody.enum';
 
@@ -26,7 +27,12 @@ export class CustodyHandoffEntity extends BaseEntity {
   @Column({ name: 'to_actor_type', type: 'enum', enum: CustodyActor })
   toActorType: CustodyActor;
 
-  @Column({ name: 'status', type: 'enum', enum: CustodyHandoffStatus, default: CustodyHandoffStatus.PENDING })
+  @Column({
+    name: 'status',
+    type: 'enum',
+    enum: CustodyHandoffStatus,
+    default: CustodyHandoffStatus.PENDING,
+  })
   status: CustodyHandoffStatus;
 
   @Column({ name: 'latitude', type: 'float', nullable: true })

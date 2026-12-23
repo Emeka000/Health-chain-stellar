@@ -12,7 +12,7 @@ import { RidersService } from './riders.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles } from '../auth/decorators/roles.decorator';
-import { UserRole } from '../users/entities/user.entity';
+import { UserRole } from '../auth/enums/user-role.enum';
 
 const MAX_LEADERBOARD_LIMIT = 100;
 
@@ -25,7 +25,7 @@ export class RidersController {
   @ApiOperation({ summary: 'Get rider leaderboard' })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(UserRole.ADMIN, UserRole.DISPATCHER)
+  @Roles(UserRole.ADMIN, 'dispatcher')
   async getLeaderboard(
     @Query('limit', new DefaultValuePipe(10), ParseIntPipe) limit: number,
   ) {
@@ -39,7 +39,7 @@ export class RidersController {
   @Get(':id')
   @ApiOperation({ summary: 'Get rider by id' })
   @UseGuards(JwtAuthGuard)
-  async getRider(@Param('id', ParseIntPipe) id: number) {
-    return this.ridersService.findById(id);
+  async getRider(@Param('id') id: string) {
+    return this.ridersService.findOne(id);
   }
 }

@@ -172,6 +172,13 @@
 | `VERIFICATION_ADMIN` | `verification:admin` | Verify / unverify healthcare actors | ✓ | — | — | — | — |
 | `SETTLEMENT_RELEASE` | `settlement:release` | Release escrowed settlement funds | ✓ | — | — | — | — |
 
+### Delivery Proofs
+
+| Permission enum | Wire value | What it allows | admin | hospital | donor | rider | vendor |
+|-----------------|------------|----------------|:-----:|:--------:|:-----:|:-----:|:------:|
+| `DELIVERY_PROOF_CREATE` | `create:delivery-proof` | Create a delivery proof and upload proof photos for assigned orders | ✓ | — | — | ✓ | — |
+| `DELIVERY_PROOF_READ` | `view:delivery-proof` | Read delivery proofs and statistics (scoped to assigned rider / tenant unless admin) | ✓ | — | — | ✓ | — |
+
 ### Analytics & Reporting
 
 | Permission enum | Wire value | What it allows | admin | hospital | donor | rider | vendor |

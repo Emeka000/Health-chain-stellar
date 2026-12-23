@@ -39,6 +39,9 @@ export {
   ValidAuthorizationInteraction,
 } from './auth.fixture';
 
+export { DonationContract } from './donation.fixture';
+export { DonationAttributionContract } from './donation-attribution.fixture';
+
 import { BloodRequestsInventoryContract } from './blood-requests-inventory.fixture';
 import { BloodRequestsSorobanContract } from './blood-requests-soroban.fixture';
 import { DispatchRidersContract } from './dispatch-riders.fixture';
@@ -60,13 +63,3 @@ export function getContractByName(name: string) {
   ];
   return contracts.find((c) => c.name === name);
 }
-
-// Re-export for convenience
-export {
-  BloodRequestsInventoryContract,
-  BloodRequestsSorobanContract,
-  DispatchRidersContract,
-  AuthContract,
-  DonationContract,
-  DonationAttributionContract,
-};

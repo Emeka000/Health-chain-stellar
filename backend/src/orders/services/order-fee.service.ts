@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { FeePolicyService } from '../../fee-policy/fee-policy.service';
@@ -41,14 +41,24 @@ export class OrderFeeService {
   }
 
   private buildDto(order: OrderEntity): FeePreviewDto {
+    if (
+      !order.geographyCode ||
+      !order.urgencyTier ||
+      !order.serviceLevel ||
+      order.estimatedDistanceKm === null
+    ) {
+      throw new BadRequestException(
+        `Order ${order.id} is missing fee policy inputs`,
+      );
+    }
+
     return {
       geographyCode: order.geographyCode,
       urgencyTier: order.urgencyTier,
       distanceKm: order.estimatedDistanceKm,
       serviceLevel: order.serviceLevel,
-      partnerId: order.partnerId,
+      partnerId: order.partnerId ?? undefined,
       quantity: order.quantity,
-      partnerId: (order as any).partnerId,
     };
   }
 }

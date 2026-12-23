@@ -434,6 +434,14 @@ export const AUDIT_EVENT_CATALOG: Record<string, AuditEventDefinition> = {
     requiresBeforeAfter: true,
     retentionYears: 10,
   },
+  'dispute.evidence.added': {
+    action: 'dispute.evidence.added',
+    category: AuditCategory.DATA_MODIFICATION,
+    severity: AuditSeverity.MEDIUM,
+    description: 'Evidence added to dispute',
+    requiresBeforeAfter: true,
+    retentionYears: 10,
+  },
 
   // ═══════════════════════════════════════════════════════════════════════════
   // Organization Management
@@ -703,6 +711,18 @@ export const AUDIT_EVENT_CATALOG: Record<string, AuditEventDefinition> = {
     category: AuditCategory.COMPLIANCE,
     severity: AuditSeverity.HIGH,
     description: 'Incident review closure validated with all actions completed',
+    requiresBeforeAfter: true,
+    retentionYears: 10,
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Participant Consent
+  // ═══════════════════════════════════════════════════════════════════════════
+  'consent.withdrawn': {
+    action: 'consent.withdrawn',
+    category: AuditCategory.COMPLIANCE,
+    severity: AuditSeverity.HIGH,
+    description: 'Participant withdrew consent to the active terms',
     requiresBeforeAfter: true,
     retentionYears: 10,
   },

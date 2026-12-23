@@ -34,6 +34,7 @@
 
 import { CreateRbacTables1708000001000 } from '../../migrations/1708000001000-CreateRbacTables';
 import { AddFineGrainedPermissionScopes1820000002000 } from '../../migrations/1820000002000-AddFineGrainedPermissionScopes';
+import { AddDeliveryProofPermissions1820000003000 } from '../../migrations/1820000003000-AddDeliveryProofPermissions';
 import { Permission } from '../enums/permission.enum';
 
 // ─── Migration registry ────────────────────────────────────────────────────
@@ -45,6 +46,7 @@ import { Permission } from '../enums/permission.enum';
 const MIGRATIONS = [
   new CreateRbacTables1708000001000(),
   new AddFineGrainedPermissionScopes1820000002000(),
+  new AddDeliveryProofPermissions1820000003000(),
 ];
 
 // ─── Known gaps (issue #1548) ──────────────────────────────────────────────

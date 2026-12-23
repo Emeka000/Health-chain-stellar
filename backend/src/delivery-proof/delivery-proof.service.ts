@@ -333,7 +333,7 @@ export class DeliveryProofService {
     query: DeliveryProofQueryDto,
     actor?: DeliveryProofActor,
   ): Promise<PaginatedResponse<DeliveryProofEntity>> {
-    const { page = 1, limit = 20 } = query;
+    const { page = 1, pageSize = 25 } = query;
     const qb = this.proofRepo.createQueryBuilder('proof');
 
     if (query.orderId) {
@@ -355,10 +355,10 @@ export class DeliveryProofService {
     }
 
     qb.orderBy('proof.createdAt', 'DESC');
-    qb.skip(PaginationUtil.getOffset(page, limit)).take(limit);
+    qb.skip(PaginationUtil.getOffset(page, pageSize)).take(pageSize);
 
     const [items, total] = await qb.getManyAndCount();
-    return PaginationUtil.buildResponse(items, total, page, limit);
+    return PaginationUtil.buildResponse(items, total, page, pageSize);
   }
 
   async query(

@@ -2,6 +2,8 @@ import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, UpdateDateCol
 import { UserEntity } from '../../users/entities/user.entity';
 import { DonationStatus, DonationAsset } from '../enums/donation.enum';
 
+export { DonationStatus };
+
 @Entity('donations')
 @Index('IDX_DONATION_MEMO', ['memo'])
 @Index('IDX_DONATION_PAYER', ['payerAddress'])
@@ -53,3 +55,5 @@ export class DonationEntity {
   @Column({ type: 'jsonb', nullable: true })
   metadata: any;
 }
+
+export { DonationEntity as Donation };
