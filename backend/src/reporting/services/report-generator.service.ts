@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Between, MoreThanOrEqual, LessThanOrEqual } from 'typeorm';
-import { BloodRequest } from '../../blood-requests/entities/blood-request.entity';
+import { BloodRequestEntity } from '../../blood-requests/entities/blood-request.entity';
 import * as PDFDocument from 'pdfkit';
 import * as ExcelJS from 'exceljs';
 import {
@@ -17,8 +17,8 @@ export class ReportGeneratorService {
   private readonly logger = new Logger(ReportGeneratorService.name);
 
   constructor(
-    @InjectRepository(BloodRequest)
-    private readonly bloodRequestRepository: Repository<BloodRequest>,
+    @InjectRepository(BloodRequestEntity)
+    private readonly bloodRequestRepository: Repository<BloodRequestEntity>,
   ) {}
 
   async generateReport(
@@ -101,7 +101,7 @@ export class ReportGeneratorService {
     return { startDate, endDate };
   }
 
-  private calculateSummary(requests: BloodRequest[]): Record<string, any> {
+  private calculateSummary(requests: BloodRequestEntity[]): Record<string, any> {
     const totalRequests = requests.length;
     const completedRequests = requests.filter(
       (r) => r.status === 'completed',

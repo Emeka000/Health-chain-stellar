@@ -8,6 +8,8 @@ import * as SorobanRpc from '@stellar/stellar-sdk/rpc';
 import { SorobanService } from '../soroban.service';
 import { BlockchainEvent } from '../entities/blockchain-event.entity';
 import { REDIS_CLIENT } from '../../redis/redis.constants';
+import { BloodStatus } from '../../blood-units/enums/blood-status.enum';
+import { BloodStatus as InventoryBloodStatus } from '@healthchain/inventory-sdk';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -168,6 +170,71 @@ describe('SorobanService.getOrganizationVerificationStatus', () => {
 
       expect(redis.del).toHaveBeenCalledWith(`org:verification:${ORG_ID}`);
       expect(store.has(`org:verification:${ORG_ID}`)).toBe(false);
+    });
+  });
+
+  describe('SorobanService blockchain operations', () => {
+    it('records blood status using the contract unit ID and status enum', async () => {
+      const service = await buildService();
+      const updateStatus = jest.fn().mockResolvedValue('tx-status');
+      (
+        service as unknown as {
+          inventoryClient: { update_status: jest.Mock };
+        }
+      ).inventoryClient = { update_status: updateStatus };
+
+      await expect(
+        service.recordStatusChange({
+          unitId: '42',
+          previousStatus: BloodStatus.AVAILABLE,
+          newStatus: BloodStatus.IN_TRANSIT,
+          changedBy: 'GACTOR',
+        }),
+      ).resolves.toBe('tx-status');
+
+      expect(updateStatus).toHaveBeenCalledWith({
+        unitId: 42n,
+        newStatus: InventoryBloodStatus.InTransit,
+        authorizedBy: 'GACTOR',
+        reason: 'Status changed from AVAILABLE to IN_TRANSIT',
+      });
+    });
+
+    it('rejects a non-numeric blood unit ID before invoking the contract', async () => {
+      const service = await buildService();
+      const updateStatus = jest.fn();
+      (
+        service as unknown as {
+          inventoryClient: { update_status: jest.Mock };
+        }
+      ).inventoryClient = { update_status: updateStatus };
+
+      await expect(
+        service.recordStatusChange({
+          unitId: 'unit-uuid',
+          previousStatus: BloodStatus.AVAILABLE,
+          newStatus: BloodStatus.RESERVED,
+          changedBy: null,
+        }),
+      ).rejects.toThrow('blood unit ID must be an unsigned integer');
+      expect(updateStatus).not.toHaveBeenCalled();
+    });
+
+    it('looks up a payment ID using the numeric Soroban request ID', async () => {
+      const service = await buildService();
+      const getPaymentByRequest = jest
+        .fn()
+        .mockResolvedValue({ paymentId: 7n });
+      (
+        service as unknown as {
+          paymentsClient: {
+            get_payment_by_request: jest.Mock;
+          };
+        }
+      ).paymentsClient = { get_payment_by_request: getPaymentByRequest };
+
+      await expect(service.getPaymentIdByRequest('12')).resolves.toBe(7n);
+      expect(getPaymentByRequest).toHaveBeenCalledWith(12n);
     });
   });
 

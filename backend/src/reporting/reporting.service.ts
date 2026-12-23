@@ -8,7 +8,7 @@ import { BloodUnit } from '../blood-units/entities/blood-unit.entity';
 import { OrderEntity } from '../orders/entities/order.entity';
 import { DisputeEntity } from '../disputes/entities/dispute.entity';
 import { OrganizationEntity } from '../organizations/entities/organization.entity';
-import { BloodRequest as BloodRequestEntity } from '../blood-requests/entities/blood-request.entity';
+import { BloodRequestEntity } from '../blood-requests/entities/blood-request.entity';
 import { PaginationUtil, PaginatedResponse } from '../common/pagination';
 
 import { ReportingQueryDto } from './dto/reporting-query.dto';

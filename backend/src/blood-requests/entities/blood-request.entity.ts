@@ -7,22 +7,13 @@ import {
   UpdateDateColumn,
 } from 'typeorm';
 
-/**
- * Urgency of a blood request as persisted on the entity.
- *
- * NOTE: This is the source of truth for the set of urgencies the domain
- * supports. The queue-side enum (`QueueRequestUrgency`) and its priority /
- * SLA maps must stay in sync with these values.
- */
-export enum RequestUrgency {
-  CRITICAL = 'CRITICAL',
-  URGENT = 'URGENT',
-  ROUTINE = 'ROUTINE',
-  SCHEDULED = 'SCHEDULED',
-}
+import { RequestUrgency } from '../enums/request-urgency.enum';
+
+export { BloodType, RequestUrgency, Urgency } from '../enums/blood-request.enums';
+export type { TriageFactorSnapshot } from '../types/triage-factor-snapshot';
 
 @Entity('blood_requests')
-export class BloodRequest {
+export class BloodRequestEntity {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
@@ -36,3 +27,5 @@ export class BloodRequest {
   @UpdateDateColumn()
   updatedAt: Date;
 }
+
+export { BloodRequestEntity as BloodRequest };

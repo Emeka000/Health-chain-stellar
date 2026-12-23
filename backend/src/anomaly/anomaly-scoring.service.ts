@@ -1,18 +1,24 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
+import Redis from 'ioredis';
 import { Repository } from 'typeorm';
 
+import { runSingletonJob } from '../common/utils/singleton-job.util';
 import { BloodRequestEntity, Urgency } from '../blood-requests/entities/blood-request.entity';
 import { OrderEntity } from '../orders/entities/order.entity';
 import { OrderStatus } from '../orders/enums/order-status.enum';
 import { PolicyCenterService } from '../policy-center/policy-center.service';
+import { REDIS_CLIENT } from '../redis/redis.constants';
 import { AnomalyIncidentEntity } from './entities/anomaly-incident.entity';
 import {
   AnomalyType,
   AnomalySeverity,
   AnomalyStatus,
 } from './enums/anomaly-type.enum';
+
+/** Lock TTL for the scoring pipeline; must exceed its worst-case run time. */
+const SCORING_PIPELINE_LOCK_TTL_MS = 25 * 60 * 1000;
 
 @Injectable()
 export class AnomalyScoringService {
@@ -26,11 +32,22 @@ export class AnomalyScoringService {
     @InjectRepository(OrderEntity)
     private readonly orderRepo: Repository<OrderEntity>,
     private readonly policyCenterService: PolicyCenterService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
-  /** Run full scoring pipeline every 30 minutes */
+  /** Run full scoring pipeline every 30 minutes (once across all replicas) */
   @Cron(CronExpression.EVERY_30_MINUTES)
   async runPipeline(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'anomaly-scoring-pipeline',
+      SCORING_PIPELINE_LOCK_TTL_MS,
+      () => this.executePipeline(),
+    );
+  }
+
+  private async executePipeline(): Promise<void> {
     this.logger.log('Running anomaly scoring pipeline');
 
     const policy = await this.policyCenterService.getActivePolicySnapshot();

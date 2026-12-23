@@ -4,7 +4,6 @@ import { getQueueToken } from '@nestjs/bullmq';
 import { getRepositoryToken } from '@nestjs/typeorm';
 
 import { UserRole } from '../auth/enums/user-role.enum';
-import { SorobanService } from '../blockchain/services/soroban.service';
 import { CompensationService } from '../common/compensation/compensation.service';
 import {
   BloodRequestIrrecoverableError,
@@ -44,7 +43,12 @@ const validDto = (): CreateBloodRequestDto => ({
   deliveryAddress: '123 Main St',
   notes: undefined,
   urgency: 'ROUTINE' as any,
-  items: [{ bloodBankId: 'bank-1', bloodType: 'A+', quantityMl: 450 } as any],
+  items: [{
+    bloodBankId: 'bank-1',
+    bloodType: 'A+',
+    component: 'WHOLE_BLOOD',
+    quantityMl: 450,
+  } as any],
 });
 
 const adminUser = { id: 'user-1', role: UserRole.ADMIN, email: 'admin@test.com' };
@@ -110,7 +114,6 @@ describe('BloodRequestsService', () => {
         { provide: BloodRequestEmailService, useValue: mockEmailService },
         { provide: PermissionsService, useValue: mockPermissionsService },
         { provide: getQueueToken(BLOOD_REQUEST_QUEUE), useValue: mockQueue },
-        { provide: SorobanService, useValue: {} },
         { provide: CompensationService, useValue: {} },
         { provide: 'TriageScoringService', useValue: {} }, // Use string if not imported
       ],
@@ -124,7 +127,22 @@ describe('BloodRequestsService', () => {
   describe('create — happy path', () => {
     it('delegates chain submission to BloodRequestChainService', async () => {
       await service.create(validDto(), adminUser as any);
-      expect(mockChainService.submitToChain).toHaveBeenCalled();
+      expect(mockChainService.submitToChain).toHaveBeenCalledWith(
+        expect.stringMatching(/^BR-/),
+        'hosp-1',
+        [
+          expect.objectContaining({
+            bloodBankId: 'bank-1',
+            bloodType: 'A+',
+            quantity: 450,
+          }),
+        ],
+        'admin@test.com',
+        expect.objectContaining({
+          hospitalAddress: 'hosp-1',
+          requiredByTimestamp: expect.any(Number),
+        }),
+      );
     });
 
     it('persists the request entity with PENDING status and tx hash', async () => {
@@ -158,7 +176,7 @@ describe('BloodRequestsService', () => {
   // ── #1524 behaviour ─────────────────────────────────────────────────────────
 
   describe('create — #1524 chain failure handling', () => {
-    it('releases reserved stock and rethrows when on-chain submission fails', async () => {
+    it('rethrows chain failures without repeating chain-service compensation', async () => {
       mockChainService.submitToChain.mockRejectedValueOnce(
         new BloodRequestIrrecoverableError('chain down', CompensationAction.RELEASE_STOCK),
       );
@@ -166,7 +184,7 @@ describe('BloodRequestsService', () => {
       await expect(service.create(validDto(), adminUser as any)).rejects.toThrow(
         BloodRequestIrrecoverableError,
       );
-      expect(mockInventoryService.releaseStockByBankAndType).toHaveBeenCalled();
+      expect(mockInventoryService.releaseStockByBankAndType).not.toHaveBeenCalled();
     });
 
     it('does not enqueue a job when on-chain submission fails', async () => {

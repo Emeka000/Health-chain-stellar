@@ -4,7 +4,6 @@ import { Repository } from 'typeorm';
 import { Donation, DonationStatus } from './entities/donation.entity';
 import { CreateDonationDto } from './dto/create-donation.dto';
 import { SorobanService } from '../soroban/soroban.service';
-import { ConfigService } from '@nestjs/config';
 
 @Injectable()
 export class DonationsService {
@@ -14,7 +13,6 @@ export class DonationsService {
     @InjectRepository(Donation)
     private readonly donationRepository: Repository<Donation>,
     private readonly sorobanService: SorobanService,
-    private readonly configService: ConfigService,
   ) {}
 
   async create(dto: CreateDonationDto): Promise<Donation> {
@@ -49,23 +47,10 @@ export class DonationsService {
       );
     }
 
-    const recipientAddress = this.configService.get<string>(
-      'STELLAR_RECIPIENT_ADDRESS',
-    );
-    if (!recipientAddress) {
-      throw new BadRequestException(
-        'Recipient Stellar address is not configured',
-      );
-    }
-
-    const verified = await this.sorobanService.verifyDonationTransaction({
+    const verified = await this.sorobanService.verifyPaymentTransaction(
       transactionHash,
-      expectedMemo: donation.memo,
-      recipientAddress,
-      payerAddress: donation.payerAddress,
-      asset: donation.asset,
-      amount: donation.amount,
-    });
+      donation.memo,
+    );
 
     if (!verified) {
       throw new BadRequestException(
@@ -77,40 +62,6 @@ export class DonationsService {
     donation.transactionHash = transactionHash;
     donation.confirmedAt = new Date();
 
-    if (!donation.paymentId) {
-      const paymentId = await this.resolvePaymentId(donation, transactionHash);
-      if (paymentId !== null) {
-        donation.paymentId = paymentId;
-      }
-    }
-
     return this.donationRepository.save(donation);
-  }
-
-  /**
-   * Resolve the on-chain u64 payment id for a donation so reconciliation can
-   * call `get_payment(payment_id)` instead of passing a transaction hash.
-   */
-  private async resolvePaymentId(
-    donation: Donation,
-    transactionHash: string,
-  ): Promise<string | null> {
-    try {
-      const byRequest = await this.sorobanService.getPaymentByRequest({
-        transactionHash,
-        memo: donation.memo,
-        payerAddress: donation.payerAddress,
-      });
-      if (byRequest !== null && byRequest !== undefined) {
-        return byRequest.toString();
-      }
-    } catch (error) {
-      this.logger.warn(
-        `Could not resolve payment id for donation ${donation.id}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-    }
-    return null;
   }
 }

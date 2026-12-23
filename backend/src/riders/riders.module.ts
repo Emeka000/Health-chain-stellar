@@ -4,6 +4,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { PolicyCenterModule } from '../policy-center/policy-center.module';
 import { ReputationEntity } from '../reputation/entities/reputation.entity';
 import { ReputationModule } from '../reputation/reputation.module';
+import { AuthModule } from '../auth/auth.module';
 
 import { AssignmentController } from './controllers/assignment.controller';
 import { RiderSearchController } from './controllers/rider-search.controller';
@@ -26,6 +27,7 @@ import { RiderSearchService } from './services/rider-search.service';
     ]),
     ReputationModule,
     PolicyCenterModule,
+    AuthModule,
   ],
   // RiderSearchController must be registered before RidersController so its
   // static routes (GET /riders/search, GET /riders/statistics) are matched

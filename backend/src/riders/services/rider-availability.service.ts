@@ -1,14 +1,18 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import Redis from 'ioredis';
 
 import { In, LessThan, Not, Repository } from 'typeorm';
 
+import { runSingletonJob } from '../../common/utils/singleton-job.util';
+import { REDIS_CLIENT } from '../../redis/redis.constants';
 import { RiderEntity } from '../entities/rider.entity';
 import { RiderStatus } from '../enums/rider-status.enum';
 
 const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
+const AUTO_OFFLINE_LOCK_TTL_MS = 4 * 60 * 1000;
 
 @Injectable()
 export class RiderAvailabilityService {
@@ -18,10 +22,21 @@ export class RiderAvailabilityService {
     @InjectRepository(RiderEntity)
     private readonly riderRepository: Repository<RiderEntity>,
     private readonly eventEmitter: EventEmitter2,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
   @Cron(CronExpression.EVERY_5_MINUTES)
   async autoOfflineInactiveRiders(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'rider-auto-offline',
+      AUTO_OFFLINE_LOCK_TTL_MS,
+      () => this.executeAutoOffline(),
+    );
+  }
+
+  private async executeAutoOffline(): Promise<void> {
     const cutoff = new Date(Date.now() - INACTIVITY_TIMEOUT_MS);
 
     const inactiveRiders = await this.riderRepository.find({

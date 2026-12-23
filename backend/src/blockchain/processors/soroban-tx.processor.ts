@@ -96,7 +96,7 @@ export class SorobanTxProcessor extends WorkerHost {
       return;
     }
     try {
-      await this.sorobanService.clearIdempotencyKey(job.idempotencyKey);
+      await this.sorobanService.releaseIdempotencyKey(job.idempotencyKey);
     } catch (error) {
       this.logger.error(
         `Failed to clear idempotency key ${job.idempotencyKey}: ${
