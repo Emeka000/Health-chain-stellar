@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  IsEnum,
   IsInt,
   IsNumber,
   IsOptional,
@@ -11,6 +12,8 @@ import {
   IsObject,
 } from 'class-validator';
 
+import { BloodType } from '../../blood-units/enums/blood-type.enum';
+
 export class SurgeSimulationRequestDto {
   @ApiProperty({
     description: 'Additional blood units demanded in the surge scenario',
@@ -20,6 +23,25 @@ export class SurgeSimulationRequestDto {
   @IsInt()
   @IsPositive()
   surgeDemandUnits!: number;
+
+  @ApiPropertyOptional({
+    description: 'Restrict the stock baseline to a single blood type',
+    enum: BloodType,
+  })
+  @IsOptional()
+  @IsEnum(BloodType)
+  bloodType?: BloodType;
+
+  @ApiPropertyOptional({
+    description:
+      'Volume of one blood unit in millilitres, used to convert stock to units (default 450)',
+    default: 450,
+  })
+  @Type(() => Number)
+  @IsOptional()
+  @IsInt()
+  @IsPositive()
+  unitVolumeMl?: number;
 
   @ApiPropertyOptional({
     description:
