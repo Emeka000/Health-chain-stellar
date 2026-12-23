@@ -8,14 +8,27 @@ import {
   PrimaryGeneratedColumn,
   UpdateDateColumn,
 } from 'typeorm';
-import { BloodType, BloodComponent, BloodUnitStatus } from '../enums/blood-unit.enum';
+
 import { OrganizationEntity } from '../../organizations/entities/organization.entity';
-import { Donor } from '../../donors/entities/donor.entity';
+import { BloodComponent } from '../enums/blood-component.enum';
+import { BloodStatus } from '../enums/blood-status.enum';
+import { BloodType } from '../enums/blood-type.enum';
+
+const nullableBigIntTransformer = {
+  to: (value: number | null | undefined): number | null =>
+    value === undefined || value === null ? null : value,
+  from: (value: string | number | null | undefined): number | null => {
+    if (value === undefined || value === null) return null;
+    const parsed = typeof value === 'number' ? value : Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  },
+};
 
 @Entity('blood_units')
 @Index(['organizationId', 'status'])
 @Index(['bloodType', 'component'])
 @Index(['expiresAt'])
+@Index(['blockchainUnitId'])
 export class BloodUnitEntity {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -33,10 +46,6 @@ export class BloodUnitEntity {
   @Column({ name: 'donor_id', nullable: true })
   donorId: string | null;
 
-  @ManyToOne(() => Donor, { onDelete: 'SET NULL', nullable: true })
-  @JoinColumn({ name: 'donor_id' })
-  donor: Donor | null;
-
   @Column({
     type: 'enum',
     enum: BloodType,
@@ -52,10 +61,10 @@ export class BloodUnitEntity {
 
   @Column({
     type: 'enum',
-    enum: BloodUnitStatus,
-    default: BloodUnitStatus.AVAILABLE,
+    enum: BloodStatus,
+    default: BloodStatus.AVAILABLE,
   })
-  status: BloodUnitStatus;
+  status: BloodStatus;
 
   @Column({ name: 'quantity_ml', type: 'int' })
   quantityMl: number;
@@ -66,7 +75,20 @@ export class BloodUnitEntity {
   @Column({ name: 'expires_at', type: 'timestamptz' })
   expiresAt: Date;
 
-  @Column({ name: 'blockchain_tx_hash', type: 'varchar', length: 128, nullable: true })
+  @Column({
+    name: 'blockchain_unit_id',
+    type: 'bigint',
+    nullable: true,
+    transformer: nullableBigIntTransformer,
+  })
+  blockchainUnitId: number | null;
+
+  @Column({
+    name: 'blockchain_tx_hash',
+    type: 'varchar',
+    length: 128,
+    nullable: true,
+  })
   blockchainTxHash: string | null;
 
   @Column({ type: 'jsonb', nullable: true })
@@ -78,3 +100,5 @@ export class BloodUnitEntity {
   @UpdateDateColumn({ name: 'updated_at', type: 'timestamptz' })
   updatedAt: Date;
 }
+
+export { BloodUnitEntity as BloodUnit };

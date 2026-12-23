@@ -37,6 +37,7 @@ import Redis from 'ioredis';
 import { Repository } from 'typeorm';
 
 import { REDIS_CLIENT } from '../redis/redis.constants';
+import { assertBlockchainUnitId } from '../common/guards/on-chain-id.guard';
 
 import {
   Client as InventoryClient,
@@ -366,6 +367,7 @@ export class SorobanService implements OnModuleInit {
     toAccount: string;
     condition: string;
   }): Promise<{ transactionHash: string }> {
+    assertBlockchainUnitId(params.unitId, 'unitId');
     this.requireClient(this.inventoryClient, 'inventory');
 
     return this.executeWithRetry(async () => {

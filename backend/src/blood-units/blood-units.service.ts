@@ -98,6 +98,11 @@ export class BloodUnitsService {
       donorId: dto.donorId,
     });
 
+    const onChainUnitId =
+      Number.isSafeInteger(result.unitId) && result.unitId > 0
+        ? result.unitId
+        : null;
+
     const barcodeData = await this.generateBarcode({
       unitNumber,
       bloodType: dto.bloodType,
@@ -105,7 +110,7 @@ export class BloodUnitsService {
       bankId: dto.bankId,
       expirationDate: dto.expirationDate,
       blockchainTransactionHash: result.transactionHash,
-      blockchainUnitId: result.unitId,
+      blockchainUnitId: onChainUnitId ?? undefined,
     });
 
     const savedUnit = await this.bloodUnitRepository.save(
@@ -118,7 +123,8 @@ export class BloodUnitsService {
         expirationDate: new Date(dto.expirationDate),
         registeredBy: user?.id,
         blockchainTransactionHash: result.transactionHash,
-        blockchainUnitId: result.unitId,
+        blockchainTxHash: result.transactionHash,
+        blockchainUnitId: onChainUnitId,
         barcodeData,
         metadata: dto.metadata,
       }),
@@ -129,7 +135,7 @@ export class BloodUnitsService {
     return {
       success: true,
       unitNumber: savedUnit.unitNumber,
-      blockchainUnitId: result.unitId,
+      blockchainUnitId: onChainUnitId,
       blockchainTransactionHash: result.transactionHash,
       barcodeData: savedUnit.barcodeData,
       message: 'Blood unit registered successfully',
@@ -221,7 +227,7 @@ export class BloodUnitsService {
     bankId: string;
     expirationDate: string | Date;
     blockchainTransactionHash?: string;
-    blockchainUnitId?: string;
+    blockchainUnitId?: number | string;
   }): Promise<string> {
     const payload = JSON.stringify({
       unitNumber: data.unitNumber,
