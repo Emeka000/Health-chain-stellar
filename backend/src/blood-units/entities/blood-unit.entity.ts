@@ -91,6 +91,22 @@ export class BloodUnitEntity {
   })
   blockchainTxHash: string | null;
 
+  /**
+   * Unit ID assigned by the inventory contract when the unit was registered
+   * on-chain. This is the only value that may be used to address the unit in
+   * contract calls — it is never derived from the UUID primary key.
+   */
+  @Column({
+    name: 'blockchain_unit_id',
+    type: 'bigint',
+    nullable: true,
+    transformer: {
+      to: (value: number | null | undefined) => value ?? null,
+      from: (value: string | null) => (value === null ? null : Number(value)),
+    },
+  })
+  blockchainUnitId: number | null;
+
   @Column({ type: 'jsonb', nullable: true })
   metadata: Record<string, unknown> | null;
 

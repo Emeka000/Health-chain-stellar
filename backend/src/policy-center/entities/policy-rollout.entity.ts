@@ -55,9 +55,14 @@ export class PolicyRolloutEntity {
   @Column({ name: 'canary_metrics', type: 'jsonb', nullable: true })
   canaryMetrics: Record<string, any> | null;
 
-  /** Evaluation result: passed | failed | pending */
+  /**
+   * Evaluation result: passed | failed | pending | insufficient_data.
+   * `insufficient_data` means the window elapsed with fewer requests than the
+   * minimum needed to judge the canary; it stays in CANARY until enough data
+   * arrives or the maximum wait expires.
+   */
   @Column({ name: 'canary_evaluation', nullable: true })
-  canaryEvaluation: 'passed' | 'failed' | 'pending' | null;
+  canaryEvaluation: 'passed' | 'failed' | 'pending' | 'insufficient_data' | null;
 
   @Column({ name: 'started_by' })
   startedBy: string;

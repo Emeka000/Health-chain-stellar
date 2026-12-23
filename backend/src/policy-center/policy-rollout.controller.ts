@@ -10,10 +10,8 @@ import {
 } from 'class-validator';
 import { RequirePermissions } from '../auth/decorators/require-permissions.decorator';
 import { Permission } from '../auth/enums/permission.enum';
-import {
-  PolicyRolloutService,
-  StartRolloutDto,
-} from './policy-rollout.service';
+import { StartRolloutDto } from './dto/start-rollout.dto';
+import { PolicyRolloutService } from './policy-rollout.service';
 
 export class RollbackRolloutDto {
   @IsString()
@@ -77,6 +75,7 @@ export class PolicyRolloutController {
 
   @ApiOperation({ summary: 'Start a new policy rollout' })
   @ApiResponse({ status: 201, description: 'Rollout started' })
+  @ApiResponse({ status: 400, description: 'Out-of-range rollout settings' })
   @RequirePermissions(Permission.ADMIN_ACCESS)
   @Post()
   start(@Body() dto: StartRolloutDto, @Req() req: { user?: { id?: string } }) {

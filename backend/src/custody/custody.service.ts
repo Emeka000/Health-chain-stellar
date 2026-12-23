@@ -6,12 +6,12 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-
 import { In, Repository } from 'typeorm';
 
-import { BloodUnit } from '../blood-units/entities/blood-unit.entity';
+import { BloodUnitEntity } from '../blood-units/entities/blood-unit.entity';
 import { SorobanService } from '../soroban/soroban.service';
-
+import { CustodyHandoffEntity } from './entities/custody-handoff.entity';
+import { CustodyActor, CustodyChainStatus, CustodyHandoffStatus } from './enums/custody.enum';
 import { ConfirmHandoffDto, RecordHandoffDto } from './dto/custody.dto';
 import { CustodyHandoffEntity } from './entities/custody-handoff.entity';
 import {
@@ -27,8 +27,8 @@ export class CustodyService {
   constructor(
     @InjectRepository(CustodyHandoffEntity)
     private readonly handoffRepo: Repository<CustodyHandoffEntity>,
-    @InjectRepository(BloodUnit)
-    private readonly bloodUnitRepo: Repository<BloodUnit>,
+    @InjectRepository(BloodUnitEntity)
+    private readonly bloodUnitRepo: Repository<BloodUnitEntity>,
     private readonly sorobanService: SorobanService,
   ) {}
 
@@ -102,12 +102,11 @@ export class CustodyService {
           ? CustodyActor.HOSPITAL
           : null;
     if (dto.toActorType !== expectedToActorType) {
-      throw new BadRequestException(
-        'Custody handoffs must follow blood_bank → rider → hospital',
-      );
+      throw new BadRequestException('Custody handoffs must follow blood_bank → rider → hospital');
     }
 
-    // Do not submit on-chain while handoff is still PENDING; chain transfer happens upon confirmation.
+    // No on-chain transfer yet: it is submitted only once the recipient
+    // confirms the handoff (see confirmHandoff).
     const handoff = this.handoffRepo.create({
       bloodUnitId: dto.bloodUnitId,
       orderId: dto.orderId ?? null,
@@ -119,10 +118,10 @@ export class CustodyService {
       longitude: dto.longitude ?? null,
       proofReference: dto.proofReference ?? null,
       contractEventId: null,
-      onChainSyncStatus: CustodyChainSyncStatus.NOT_SUBMITTED,
-      onChainSyncError: null,
-      onChainSyncAttempts: 0,
-      onChainSyncedAt: null,
+      chainStatus: CustodyChainStatus.AWAITING_CONFIRMATION,
+      chainError: null,
+      chainAttempts: 0,
+      chainLastAttemptAt: null,
       performedByUserId,
       status: CustodyHandoffStatus.PENDING,
     });
@@ -164,40 +163,87 @@ export class CustodyService {
     if (dto.proofReference) handoff.proofReference = dto.proofReference;
 
     const confirmed = await this.handoffRepo.save(handoff);
+
+    // Mirror the accepted transfer on-chain. Failures are recorded on the
+    // handoff (chainStatus/chainError) and can be retried.
     return this.submitOnChainTransfer(confirmed);
   }
 
+  /**
+   * Retry the on-chain transfer for a confirmed handoff whose previous
+   * attempt failed or was skipped because the unit had no on-chain ID.
+   */
   async retryOnChainTransfer(id: string): Promise<CustodyHandoffEntity> {
     const handoff = await this.handoffRepo.findOne({ where: { id } });
     if (!handoff) throw new NotFoundException('Custody handoff not found');
-
     if (handoff.status !== CustodyHandoffStatus.CONFIRMED) {
+      throw new BadRequestException('Only confirmed handoffs are transferred on-chain');
+    }
+    if (
+      handoff.chainStatus !== CustodyChainStatus.FAILED &&
+      handoff.chainStatus !== CustodyChainStatus.MISSING_UNIT_ID
+    ) {
       throw new BadRequestException(
-        'Only confirmed custody handoffs can be retried on-chain',
+        `On-chain transfer is not retryable from state '${handoff.chainStatus}'`,
       );
     }
-
-    if (handoff.onChainSyncStatus === CustodyChainSyncStatus.SYNCED) {
-      throw new BadRequestException(
-        'Custody handoff is already synced on-chain',
-      );
-    }
-
     return this.submitOnChainTransfer(handoff);
   }
 
-  async getPendingOnChainSyncs(): Promise<CustodyHandoffEntity[]> {
+  /** Confirmed handoffs whose on-chain transfer failed or was skipped. */
+  async findUnsyncedHandoffs(): Promise<CustodyHandoffEntity[]> {
     return this.handoffRepo.find({
       where: {
         status: CustodyHandoffStatus.CONFIRMED,
-        onChainSyncStatus: In([
-          CustodyChainSyncStatus.FAILED,
-          CustodyChainSyncStatus.SKIPPED_MISSING_ON_CHAIN_ID,
-          CustodyChainSyncStatus.NOT_SUBMITTED,
-        ]),
+        chainStatus: In([CustodyChainStatus.FAILED, CustodyChainStatus.MISSING_UNIT_ID]),
       },
-      order: { confirmedAt: 'ASC', createdAt: 'ASC' },
+      order: { createdAt: 'ASC' },
     });
+  }
+
+  /**
+   * Submit the custody transfer to the inventory contract using the unit's
+   * stored on-chain ID. The ID is never derived from the UUID primary key:
+   * when it is missing the call is skipped and the state recorded.
+   */
+  private async submitOnChainTransfer(
+    handoff: CustodyHandoffEntity,
+  ): Promise<CustodyHandoffEntity> {
+    const bloodUnit = await this.bloodUnitRepo.findOne({ where: { id: handoff.bloodUnitId } });
+    const onChainUnitId = bloodUnit?.blockchainUnitId ?? null;
+
+    if (onChainUnitId === null || onChainUnitId === undefined) {
+      this.logger.warn(
+        `Blood unit ${handoff.bloodUnitId} has no on-chain unit ID; custody handoff ${handoff.id} not transferred on-chain.`,
+      );
+      handoff.chainStatus = CustodyChainStatus.MISSING_UNIT_ID;
+      handoff.chainError = 'Blood unit has no on-chain unit ID';
+      return this.handoffRepo.save(handoff);
+    }
+
+    handoff.chainAttempts = (handoff.chainAttempts ?? 0) + 1;
+    handoff.chainLastAttemptAt = new Date();
+
+    try {
+      const result = await this.sorobanService.transferCustody({
+        unitId: onChainUnitId,
+        fromAccount: handoff.fromActorId,
+        toAccount: handoff.toActorId,
+        condition: `${handoff.fromActorType}→${handoff.toActorType}`,
+      });
+      handoff.contractEventId = result.transactionHash;
+      handoff.chainStatus = CustodyChainStatus.SUBMITTED;
+      handoff.chainError = null;
+    } catch (err: unknown) {
+      const message = (err as Error).message;
+      this.logger.warn(
+        `On-chain custody transfer failed for handoff ${handoff.id} (unit ${handoff.bloodUnitId}): ${message}. Marked for retry.`,
+      );
+      handoff.chainStatus = CustodyChainStatus.FAILED;
+      handoff.chainError = message;
+    }
+
+    return this.handoffRepo.save(handoff);
   }
 
   async getTimeline(bloodUnitId: string): Promise<CustodyHandoffEntity[]> {

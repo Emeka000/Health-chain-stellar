@@ -10,9 +10,14 @@ export enum CustodyHandoffStatus {
   CANCELLED = 'cancelled',
 }
 
-export enum CustodyChainSyncStatus {
-  NOT_SUBMITTED = 'not_submitted',
-  SYNCED = 'synced',
-  SKIPPED_MISSING_ON_CHAIN_ID = 'skipped_missing_on_chain_id',
+/** State of the on-chain custody transfer that mirrors a handoff. */
+export enum CustodyChainStatus {
+  /** Handoff not yet confirmed — nothing is submitted on-chain before confirmation. */
+  AWAITING_CONFIRMATION = 'awaiting_confirmation',
+  /** Transfer recorded on-chain; `contractEventId` holds the transaction hash. */
+  SUBMITTED = 'submitted',
+  /** The contract call failed; retryable. */
   FAILED = 'failed',
+  /** The blood unit has no stored on-chain unit ID; retryable once it has one. */
+  MISSING_UNIT_ID = 'missing_unit_id',
 }

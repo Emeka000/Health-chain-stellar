@@ -1,14 +1,24 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { FileMetadataModule } from '../file-metadata/file-metadata.module';
-import { MediaProcessingService } from './media-processing.service';
+import {
+  MALWARE_SCANNER,
+  MediaProcessingService,
+  createClamAvScanner,
+} from './media-processing.service';
 import { MediaProcessingController } from './media-processing.controller';
-import { ClamAvScanner } from './malware-scanner';
 
 @Module({
   imports: [ConfigModule, FileMetadataModule],
   controllers: [MediaProcessingController],
-  providers: [MediaProcessingService, ClamAvScanner],
+  providers: [
+    MediaProcessingService,
+    {
+      provide: MALWARE_SCANNER,
+      inject: [ConfigService],
+      useFactory: (configService: ConfigService) => createClamAvScanner(configService),
+    },
+  ],
   exports: [MediaProcessingService],
 })
 export class MediaProcessingModule {}

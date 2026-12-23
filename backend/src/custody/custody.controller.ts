@@ -84,6 +84,22 @@ export class CustodyController {
     return this.service.retryOnChainTransfer(id);
   }
 
+  @Get('handoffs/chain-unsynced')
+  @RequirePermissions(Permission.TRANSFER_CUSTODY)
+  @ApiOperation({
+    summary: 'List confirmed handoffs whose on-chain transfer failed or was skipped',
+  })
+  unsynced() {
+    return this.service.findUnsyncedHandoffs();
+  }
+
+  @Post('handoffs/:id/retry-chain')
+  @RequirePermissions(Permission.TRANSFER_CUSTODY)
+  @ApiOperation({ summary: 'Retry the on-chain transfer for a confirmed handoff' })
+  retryChain(@Param('id') id: string) {
+    return this.service.retryOnChainTransfer(id);
+  }
+
   @Get('units/:bloodUnitId/timeline')
   @RequirePermissions(Permission.VIEW_BLOODUNIT_TRAIL)
   @ApiOperation({ summary: 'Get full custody timeline for a blood unit' })

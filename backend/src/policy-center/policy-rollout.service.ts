@@ -14,14 +14,23 @@ import { CanaryMetricEntity } from './entities/canary-metric.entity';
 import { RolloutStatus } from './enums/rollout-status.enum';
 import { PolicyVersionStatus } from './enums/policy-version-status.enum';
 import { PolicyReplayService } from './policy-replay.service';
+import { StartRolloutDto } from './dto/start-rollout.dto';
 
-export interface StartRolloutDto {
-  policyVersionId: string;
-  canaryPercent?: number;
-  stepPercent?: number;
-  canaryWindowMinutes?: number;
-  errorRateThreshold?: number;
-}
+export { StartRolloutDto };
+
+/**
+ * Minimum number of requests a canary must have served before its error rate
+ * is trusted. Below this the canary is never expanded or activated.
+ */
+export const MIN_CANARY_REQUESTS = Number(process.env.POLICY_CANARY_MIN_REQUESTS ?? 100);
+
+/**
+ * How long after the evaluation window a canary may keep waiting for enough
+ * data. Once exceeded, the rollout is rolled back as inconclusive.
+ */
+export const MAX_CANARY_EXTRA_WAIT_MINUTES = Number(
+  process.env.POLICY_CANARY_MAX_EXTRA_WAIT_MINUTES ?? 24 * 60,
+);
 
 export interface RolloutSummary {
   rolloutId: string;
@@ -176,8 +185,13 @@ export class PolicyRolloutService {
 
     const totalRequests = metrics.reduce((s, m) => s + m.totalRequests, 0);
     const totalErrors = metrics.reduce((s, m) => s + m.errorCount, 0);
-    const aggregateErrorRate =
-      totalRequests > 0 ? totalErrors / totalRequests : 0;
+
+    if (totalRequests < MIN_CANARY_REQUESTS) {
+      await this.handleInsufficientData(rollout, windowEnd, totalRequests, totalErrors);
+      return;
+    }
+
+    const aggregateErrorRate = totalErrors / totalRequests;
 
     const passed = aggregateErrorRate <= rollout.errorRateThreshold;
 
@@ -185,6 +199,7 @@ export class PolicyRolloutService {
       totalRequests,
       totalErrors,
       aggregateErrorRate,
+      minRequests: MIN_CANARY_REQUESTS,
       threshold: rollout.errorRateThreshold,
       windowMinutes: rollout.canaryWindowMinutes,
       evaluatedAt: new Date().toISOString(),
@@ -218,6 +233,54 @@ export class PolicyRolloutService {
         rollout.id,
         'system',
         'Canary evaluation failed: error rate exceeded threshold',
+      );
+    }
+  }
+
+  /**
+   * The window elapsed without enough traffic to judge the canary. Keep it in
+   * CANARY (no expansion, no activation) until enough requests are recorded;
+   * once the maximum wait has passed, roll it back as inconclusive.
+   */
+  private async handleInsufficientData(
+    rollout: PolicyRolloutEntity,
+    windowEnd: Date,
+    totalRequests: number,
+    totalErrors: number,
+  ): Promise<void> {
+    const deadline = new Date(
+      windowEnd.getTime() + MAX_CANARY_EXTRA_WAIT_MINUTES * 60_000,
+    );
+    const firstTime = rollout.canaryEvaluation !== 'insufficient_data';
+
+    rollout.canaryEvaluation = 'insufficient_data';
+    rollout.canaryMetrics = {
+      totalRequests,
+      totalErrors,
+      aggregateErrorRate: totalRequests > 0 ? totalErrors / totalRequests : null,
+      minRequests: MIN_CANARY_REQUESTS,
+      threshold: rollout.errorRateThreshold,
+      windowMinutes: rollout.canaryWindowMinutes,
+      waitDeadline: deadline.toISOString(),
+      evaluatedAt: new Date().toISOString(),
+    };
+    await this.rolloutRepo.save(rollout);
+
+    if (new Date() >= deadline) {
+      this.logger.error(
+        `[Rollout] Canary for rollout=${rollout.id} still has insufficient data (${totalRequests}/${MIN_CANARY_REQUESTS} requests) after the maximum wait — rolling back`,
+      );
+      await this.emergencyRollback(
+        rollout.id,
+        'system',
+        `Canary inconclusive: only ${totalRequests} of ${MIN_CANARY_REQUESTS} required requests recorded before ${deadline.toISOString()}`,
+      );
+      return;
+    }
+
+    if (firstTime) {
+      this.logger.warn(
+        `[Rollout] Canary for rollout=${rollout.id} has insufficient data (${totalRequests}/${MIN_CANARY_REQUESTS} requests) — holding in CANARY until ${deadline.toISOString()}`,
       );
     }
   }

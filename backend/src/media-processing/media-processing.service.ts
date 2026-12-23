@@ -6,11 +6,17 @@ import * as path from 'path';
 import {
   BadRequestException,
   ForbiddenException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import {
+  FileLifecycleStatus,
+  FileOwnerType,
+} from '../file-metadata/entities/file-metadata.entity';
 import { FileMetadataService } from '../file-metadata/file-metadata.service';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -25,6 +31,13 @@ export enum MediaProcessingState {
 
 export const MEDIA_OWNER_TYPES = ['user', 'organization', 'blood_bank'] as const;
 export type MediaOwnerType = (typeof MEDIA_OWNER_TYPES)[number];
+
+/** File-metadata owner type recorded for each media owner type. */
+const MEDIA_OWNER_FILE_TYPES: Record<MediaOwnerType, FileOwnerType> = {
+  user: FileOwnerType.USER,
+  organization: FileOwnerType.ORGANIZATION,
+  blood_bank: FileOwnerType.BLOOD_BANK,
+};
 
 export interface MediaUploadContext {
   ownerId: string;
@@ -42,6 +55,13 @@ export interface ProcessedMedia {
   rejectionReason?: string;
   processedAt: string;
   scanner?: { name: string; version: string };
+}
+
+export interface ServableFile {
+  storagePath: string;
+  contentType: string;
+  sizeBytes: number | null;
+  filename: string | null;
 }
 
 export interface SignedUrlResult {
@@ -63,6 +83,17 @@ export interface MalwareScanResult {
 export interface MalwareScanner {
   readonly name: string;
   scan(buffer: Buffer, filename: string): Promise<MalwareScanResult>;
+}
+
+/** Injection token for the malware scanner used by MediaProcessingService. */
+export const MALWARE_SCANNER = Symbol('MALWARE_SCANNER');
+
+/** Build the default ClamAV scanner from configuration. */
+export function createClamAvScanner(configService: ConfigService): ClamAvScanner {
+  const host = configService.get<string>('CLAMAV_HOST', '127.0.0.1');
+  const port = configService.get<number>('CLAMAV_PORT', 3310);
+  const timeoutMs = configService.get<number>('CLAMAV_TIMEOUT_MS', 10000);
+  return new ClamAvScanner(host, port, timeoutMs, new Logger('ClamAvScanner'));
 }
 
 /**
@@ -213,16 +244,14 @@ export class MediaProcessingService {
   constructor(
     private readonly configService: ConfigService,
     private readonly fileMetadataService: FileMetadataService,
+    @Optional() @Inject(MALWARE_SCANNER) scanner?: MalwareScanner,
   ) {
     this.signedUrlTtlSeconds = this.configService.get<number>(
       'MEDIA_SIGNED_URL_TTL_SECONDS',
       900,
     );
 
-    const host = this.configService.get<string>('CLAMAV_HOST', '127.0.0.1');
-    const port = this.configService.get<number>('CLAMAV_PORT', 3310);
-    const timeoutMs = this.configService.get<number>('CLAMAV_TIMEOUT_MS', 10000);
-    this.scanner = new ClamAvScanner(host, port, timeoutMs, this.logger);
+    this.scanner = scanner ?? createClamAvScanner(this.configService);
   }
 
   // ── Public API ─────────────────────────────────────────────────────────────
@@ -234,6 +263,7 @@ export class MediaProcessingService {
    *  3. Malware scan (ClamAV, fail-closed)
    *  4. Metadata strip (JPEG EXIF, PNG tEXt chunks, SVG sanitize)
    *  5. Write to approved storage path
+   *  6. Register file metadata (the returned fileId is the metadata record id)
    *
    * Throws BadRequestException with an auditable reason on any failure.
    * Never writes to the approved path until all checks pass.
@@ -296,12 +326,35 @@ export class MediaProcessingService {
     this.ensureDir(path.dirname(storagePath));
     fs.writeFileSync(storagePath, sanitizedBuffer);
 
+    // 8. Register metadata so the file can be served, owned and GC'd.
+    //    If registration fails, remove the file so nothing is left on disk
+    //    without a record pointing to it.
+    let registeredId: string;
+    try {
+      const record = await this.fileMetadataService.register({
+        ownerType: MEDIA_OWNER_FILE_TYPES[context.ownerType],
+        ownerId: context.ownerId,
+        storagePath,
+        originalFilename: file.originalname,
+        contentType: detectedMime,
+        sizeBytes: sanitizedBuffer.length,
+        sha256Hash: sha256,
+      });
+      registeredId = record.id;
+    } catch (err) {
+      this.removeFile(storagePath);
+      this.logger.error(
+        `Media metadata registration failed for ${storagePath}: ${(err as Error).message}`,
+      );
+      throw err;
+    }
+
     this.logger.log(
-      `Media approved: fileId=${fileId} category=${context.category} mime=${detectedMime} size=${sanitizedBuffer.length} scanner=${scanResult.scanner.name}@${scanResult.scanner.version}`,
+      `Media approved: fileId=${registeredId} category=${context.category} mime=${detectedMime} size=${sanitizedBuffer.length} scanner=${scanResult.scanner.name}@${scanResult.scanner.version}`,
     );
 
     return {
-      fileId,
+      fileId: registeredId,
       state: MediaProcessingState.APPROVED,
       storagePath,
       sha256,
@@ -351,7 +404,40 @@ export class MediaProcessingService {
     return entry.fileId;
   }
 
+  /**
+   * Resolve a signed URL token to the stored file it grants access to.
+   * Enforces token expiry and ownership, and only serves ACTIVE files
+   * that still exist on disk.
+   */
+  async resolveServableFile(token: string, requestingOwnerId: string): Promise<ServableFile> {
+    const fileId = this.resolveSignedUrl(token, requestingOwnerId);
+    const record = await this.fileMetadataService.findById(fileId);
+    if (!record || record.status !== FileLifecycleStatus.ACTIVE) {
+      throw new NotFoundException(`File '${fileId}' not found`);
+    }
+    if (record.ownerId !== requestingOwnerId) {
+      throw new ForbiddenException('Access denied: you do not own this file');
+    }
+    if (!fs.existsSync(record.storagePath)) {
+      throw new NotFoundException(`File '${fileId}' content is missing`);
+    }
+    return {
+      storagePath: record.storagePath,
+      contentType: record.contentType ?? 'application/octet-stream',
+      sizeBytes: record.sizeBytes !== null ? Number(record.sizeBytes) : null,
+      filename: record.originalFilename,
+    };
+  }
+
   // ── Private helpers ────────────────────────────────────────────────────────
+
+  private removeFile(storagePath: string): void {
+    try {
+      if (fs.existsSync(storagePath)) fs.unlinkSync(storagePath);
+    } catch (err) {
+      this.logger.error(`Could not remove unregistered file ${storagePath}: ${(err as Error).message}`);
+    }
+  }
 
   private reject(
     fileId: string,
