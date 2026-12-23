@@ -9,3 +9,10 @@ export enum CustodyHandoffStatus {
   CONFIRMED = 'confirmed',
   CANCELLED = 'cancelled',
 }
+
+export enum CustodyChainSyncStatus {
+  NOT_SUBMITTED = 'not_submitted',
+  SYNCED = 'synced',
+  SKIPPED_MISSING_ON_CHAIN_ID = 'skipped_missing_on_chain_id',
+  FAILED = 'failed',
+}

@@ -1,11 +1,17 @@
 import { Entity, Column, Index } from 'typeorm';
+
 import { BaseEntity } from '../../common/entities/base.entity';
-import { CustodyActor, CustodyHandoffStatus } from '../enums/custody.enum';
+import {
+  CustodyActor,
+  CustodyChainSyncStatus,
+  CustodyHandoffStatus,
+} from '../enums/custody.enum';
 
 @Entity('custody_handoffs')
 @Index(['bloodUnitId'])
 @Index(['orderId'])
 @Index(['status'])
+@Index(['onChainSyncStatus'])
 export class CustodyHandoffEntity extends BaseEntity {
   @Column({ name: 'blood_unit_id', type: 'varchar' })
   bloodUnitId: string;
@@ -25,7 +31,12 @@ export class CustodyHandoffEntity extends BaseEntity {
   @Column({ name: 'to_actor_type', type: 'enum', enum: CustodyActor })
   toActorType: CustodyActor;
 
-  @Column({ name: 'status', type: 'enum', enum: CustodyHandoffStatus, default: CustodyHandoffStatus.PENDING })
+  @Column({
+    name: 'status',
+    type: 'enum',
+    enum: CustodyHandoffStatus,
+    default: CustodyHandoffStatus.PENDING,
+  })
   status: CustodyHandoffStatus;
 
   @Column({ name: 'latitude', type: 'float', nullable: true })
@@ -39,6 +50,23 @@ export class CustodyHandoffEntity extends BaseEntity {
 
   @Column({ name: 'contract_event_id', type: 'varchar', nullable: true })
   contractEventId: string | null;
+
+  @Column({
+    name: 'on_chain_sync_status',
+    type: 'enum',
+    enum: CustodyChainSyncStatus,
+    default: CustodyChainSyncStatus.NOT_SUBMITTED,
+  })
+  onChainSyncStatus: CustodyChainSyncStatus;
+
+  @Column({ name: 'on_chain_sync_error', type: 'text', nullable: true })
+  onChainSyncError: string | null;
+
+  @Column({ name: 'on_chain_sync_attempts', type: 'int', default: 0 })
+  onChainSyncAttempts: number;
+
+  @Column({ name: 'on_chain_synced_at', type: 'timestamptz', nullable: true })
+  onChainSyncedAt: Date | null;
 
   @Column({ name: 'confirmed_at', type: 'timestamptz', nullable: true })
   confirmedAt: Date | null;

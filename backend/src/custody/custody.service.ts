@@ -6,13 +6,19 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+
+import { In, Repository } from 'typeorm';
 
 import { BloodUnit } from '../blood-units/entities/blood-unit.entity';
 import { SorobanService } from '../soroban/soroban.service';
-import { CustodyHandoffEntity } from './entities/custody-handoff.entity';
-import { CustodyActor, CustodyHandoffStatus } from './enums/custody.enum';
+
 import { ConfirmHandoffDto, RecordHandoffDto } from './dto/custody.dto';
+import { CustodyHandoffEntity } from './entities/custody-handoff.entity';
+import {
+  CustodyActor,
+  CustodyChainSyncStatus,
+  CustodyHandoffStatus,
+} from './enums/custody.enum';
 
 @Injectable()
 export class CustodyService {
@@ -31,26 +37,43 @@ export class CustodyService {
     performedByUserId: string,
     callerOrganizationId?: string | null,
   ): Promise<CustodyHandoffEntity> {
-    if (performedByUserId !== dto.fromActorId && callerOrganizationId !== dto.fromActorId) {
-      throw new ForbiddenException('Only the current custodian may initiate this handoff');
+    if (
+      performedByUserId !== dto.fromActorId &&
+      callerOrganizationId !== dto.fromActorId
+    ) {
+      throw new ForbiddenException(
+        'Only the current custodian may initiate this handoff',
+      );
     }
     if (dto.fromActorId === dto.toActorId) {
-      throw new BadRequestException('A custody handoff must transfer custody to a different actor');
+      throw new BadRequestException(
+        'A custody handoff must transfer custody to a different actor',
+      );
     }
 
-    const bloodUnit = await this.bloodUnitRepo.findOne({ where: { id: dto.bloodUnitId } });
+    const bloodUnit = await this.bloodUnitRepo.findOne({
+      where: { id: dto.bloodUnitId },
+    });
     if (!bloodUnit) throw new NotFoundException('Blood unit not found');
 
     const pending = await this.handoffRepo.findOne({
-      where: { bloodUnitId: dto.bloodUnitId, status: CustodyHandoffStatus.PENDING },
+      where: {
+        bloodUnitId: dto.bloodUnitId,
+        status: CustodyHandoffStatus.PENDING,
+      },
     });
     if (pending) {
-      throw new BadRequestException('A custody handoff is already pending for this blood unit');
+      throw new BadRequestException(
+        'A custody handoff is already pending for this blood unit',
+      );
     }
 
     // Chain-continuity check: fromActorId must match the toActorId of the last confirmed handoff for this unit
     const lastConfirmed = await this.handoffRepo.findOne({
-      where: { bloodUnitId: dto.bloodUnitId, status: CustodyHandoffStatus.CONFIRMED },
+      where: {
+        bloodUnitId: dto.bloodUnitId,
+        status: CustodyHandoffStatus.CONFIRMED,
+      },
       order: { createdAt: 'DESC' },
     });
 
@@ -79,25 +102,12 @@ export class CustodyService {
           ? CustodyActor.HOSPITAL
           : null;
     if (dto.toActorType !== expectedToActorType) {
-      throw new BadRequestException('Custody handoffs must follow blood_bank → rider → hospital');
-    }
-
-    // Initiate on-chain custody transfer
-    let contractEventId: string | null = null;
-    try {
-      const result = await this.sorobanService.transferCustody({
-        unitId: parseInt(dto.bloodUnitId, 10),
-        fromAccount: dto.fromActorId,
-        toAccount: dto.toActorId,
-        condition: `${dto.fromActorType}→${dto.toActorType}`,
-      });
-      contractEventId = result.transactionHash;
-    } catch (err: unknown) {
-      this.logger.warn(
-        `On-chain custody transfer failed for unit ${dto.bloodUnitId}: ${(err as Error).message}. Persisting off-chain record only.`,
+      throw new BadRequestException(
+        'Custody handoffs must follow blood_bank → rider → hospital',
       );
     }
 
+    // Do not submit on-chain while handoff is still PENDING; chain transfer happens upon confirmation.
     const handoff = this.handoffRepo.create({
       bloodUnitId: dto.bloodUnitId,
       orderId: dto.orderId ?? null,
@@ -108,7 +118,11 @@ export class CustodyService {
       latitude: dto.latitude ?? null,
       longitude: dto.longitude ?? null,
       proofReference: dto.proofReference ?? null,
-      contractEventId,
+      contractEventId: null,
+      onChainSyncStatus: CustodyChainSyncStatus.NOT_SUBMITTED,
+      onChainSyncError: null,
+      onChainSyncAttempts: 0,
+      onChainSyncedAt: null,
       performedByUserId,
       status: CustodyHandoffStatus.PENDING,
     });
@@ -129,11 +143,16 @@ export class CustodyService {
     }
 
     if (callerUserId === handoff.performedByUserId) {
-      throw new ForbiddenException('The user who initiated a handoff cannot confirm it');
+      throw new ForbiddenException(
+        'The user who initiated a handoff cannot confirm it',
+      );
     }
 
     // Only the intended recipient (toActorId) may confirm receipt
-    if (callerUserId !== handoff.toActorId && callerOrganizationId !== handoff.toActorId) {
+    if (
+      callerUserId !== handoff.toActorId &&
+      callerOrganizationId !== handoff.toActorId
+    ) {
       throw new ForbiddenException(
         'Only the intended recipient of this handoff may confirm it',
       );
@@ -144,7 +163,41 @@ export class CustodyService {
     handoff.performedByUserId = callerUserId;
     if (dto.proofReference) handoff.proofReference = dto.proofReference;
 
-    return this.handoffRepo.save(handoff);
+    const confirmed = await this.handoffRepo.save(handoff);
+    return this.submitOnChainTransfer(confirmed);
+  }
+
+  async retryOnChainTransfer(id: string): Promise<CustodyHandoffEntity> {
+    const handoff = await this.handoffRepo.findOne({ where: { id } });
+    if (!handoff) throw new NotFoundException('Custody handoff not found');
+
+    if (handoff.status !== CustodyHandoffStatus.CONFIRMED) {
+      throw new BadRequestException(
+        'Only confirmed custody handoffs can be retried on-chain',
+      );
+    }
+
+    if (handoff.onChainSyncStatus === CustodyChainSyncStatus.SYNCED) {
+      throw new BadRequestException(
+        'Custody handoff is already synced on-chain',
+      );
+    }
+
+    return this.submitOnChainTransfer(handoff);
+  }
+
+  async getPendingOnChainSyncs(): Promise<CustodyHandoffEntity[]> {
+    return this.handoffRepo.find({
+      where: {
+        status: CustodyHandoffStatus.CONFIRMED,
+        onChainSyncStatus: In([
+          CustodyChainSyncStatus.FAILED,
+          CustodyChainSyncStatus.SKIPPED_MISSING_ON_CHAIN_ID,
+          CustodyChainSyncStatus.NOT_SUBMITTED,
+        ]),
+      },
+      order: { confirmedAt: 'ASC', createdAt: 'ASC' },
+    });
   }
 
   async getTimeline(bloodUnitId: string): Promise<CustodyHandoffEntity[]> {
@@ -167,13 +220,19 @@ export class CustodyService {
    */
   async assertCustodyComplete(orderId: string): Promise<void> {
     const handoffs = await this.handoffRepo.find({ where: { orderId } });
-    const confirmed = handoffs.filter((h) => h.status === CustodyHandoffStatus.CONFIRMED);
+    const confirmed = handoffs.filter(
+      (h) => h.status === CustodyHandoffStatus.CONFIRMED,
+    );
 
     const hasBankToRider = confirmed.some(
-      (h) => h.fromActorType === 'blood_bank' && h.toActorType === 'rider',
+      (h) =>
+        h.fromActorType === CustodyActor.BLOOD_BANK &&
+        h.toActorType === CustodyActor.RIDER,
     );
     const hasRiderToHospital = confirmed.some(
-      (h) => h.fromActorType === 'rider' && h.toActorType === 'hospital',
+      (h) =>
+        h.fromActorType === CustodyActor.RIDER &&
+        h.toActorType === CustodyActor.HOSPITAL,
     );
 
     if (!hasBankToRider || !hasRiderToHospital) {
@@ -181,5 +240,70 @@ export class CustodyService {
         'Delivery cannot be completed: missing confirmed custody handoffs (blood_bank→rider and rider→hospital required)',
       );
     }
+  }
+
+  private async submitOnChainTransfer(
+    handoff: CustodyHandoffEntity,
+  ): Promise<CustodyHandoffEntity> {
+    const bloodUnit = await this.bloodUnitRepo.findOne({
+      where: { id: handoff.bloodUnitId },
+    });
+    const onChainUnitId = this.resolveOnChainUnitId(bloodUnit);
+
+    if (onChainUnitId === null) {
+      handoff.contractEventId = null;
+      handoff.onChainSyncStatus =
+        CustodyChainSyncStatus.SKIPPED_MISSING_ON_CHAIN_ID;
+      handoff.onChainSyncError = `Blood unit ${handoff.bloodUnitId} has no stored on-chain unit ID; on-chain custody transfer skipped`;
+      handoff.onChainSyncedAt = null;
+      this.logger.warn(
+        `Skipping on-chain custody transfer for handoff ${handoff.id} (unit ${handoff.bloodUnitId}): missing blockchainUnitId`,
+      );
+      return this.handoffRepo.save(handoff);
+    }
+
+    handoff.onChainSyncAttempts = (handoff.onChainSyncAttempts ?? 0) + 1;
+
+    try {
+      const result = await this.sorobanService.transferCustody({
+        unitId: onChainUnitId,
+        fromAccount: handoff.fromActorId,
+        toAccount: handoff.toActorId,
+        condition: `${handoff.fromActorType}→${handoff.toActorType}`,
+      });
+      handoff.contractEventId = result.transactionHash;
+      handoff.onChainSyncStatus = CustodyChainSyncStatus.SYNCED;
+      handoff.onChainSyncError = null;
+      handoff.onChainSyncedAt = new Date();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      handoff.contractEventId = null;
+      handoff.onChainSyncStatus = CustodyChainSyncStatus.FAILED;
+      handoff.onChainSyncError = message;
+      handoff.onChainSyncedAt = null;
+      this.logger.warn(
+        `On-chain custody transfer failed for handoff ${handoff.id} (unit ${handoff.bloodUnitId}, on-chain ID ${onChainUnitId}): ${message}. Recorded for retry.`,
+      );
+    }
+
+    return this.handoffRepo.save(handoff);
+  }
+
+  /**
+   * Returns the stored positive safe-integer on-chain unit ID from BloodUnit.
+   * Never derives an on-chain ID from a UUID or off-chain primary key.
+   */
+  private resolveOnChainUnitId(
+    bloodUnit: BloodUnit | null | undefined,
+  ): number | null {
+    const raw = bloodUnit?.blockchainUnitId as unknown;
+    if (typeof raw === 'number') {
+      return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+    }
+    if (typeof raw === 'string' && /^[1-9]\d*$/.test(raw)) {
+      const parsed = Number(raw);
+      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+    }
+    return null;
   }
 }
