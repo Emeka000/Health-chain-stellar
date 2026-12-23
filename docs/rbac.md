@@ -198,6 +198,46 @@
 
 ---
 
+## Global Guard Chain
+
+Authentication and authorization are enforced **globally**. `AppModule`
+([`backend/src/app.module.ts`](../backend/src/app.module.ts)) registers three
+`APP_GUARD` providers, and Nest runs them in registration order on every HTTP route:
+
+| # | Guard | What it does | Failure |
+|---|-------|--------------|---------|
+| 1 | `JwtAuthGuard` | Requires a valid Bearer access token and populates `request.user`. Skipped for `@Public()` routes. | `401 Unauthorized` |
+| 2 | `PermissionsGuard` | Enforces `@RequirePermissions(...)` against the permissions of `request.user.role`. Skipped for `@Public()` routes; routes with no `@RequirePermissions` only need authentication. | `403 Forbidden` |
+| 3 | `RoleAwareThrottlerGuard` | Rate limits requests, with limits keyed on the authenticated role. | `429 Too Many Requests` |
+
+The order matters: `PermissionsGuard` and the throttler read `request.user`, which only
+exists after `JwtAuthGuard` has run. Controller- or handler-level `@UseGuards(...)` run
+**after** the global chain, so they can add checks but cannot relax them.
+
+**Consequences for controller authors**
+
+- A controller does **not** need `@UseGuards(JwtAuthGuard)`: every route is
+  authenticated by default.
+- `@RequirePermissions(...)` only works because `PermissionsGuard` is global. If the guard
+  is removed from `AppModule`, every permission decorator becomes a no-op.
+- A route that must be reachable without a token (login, registration, health probes,
+  signed webhooks, public transparency data, …) must be marked `@Public()` on the handler
+  or the controller class. Anything not marked `@Public()` returns `401` without a token.
+
+**Regression tests**
+
+- [`backend/src/app.module.guards.spec.ts`](../backend/src/app.module.guards.spec.ts)
+  fails if `JwtAuthGuard` / `PermissionsGuard` are not registered as `APP_GUARD`, or if
+  the chain is reordered.
+- [`backend/test/global-auth-guard.e2e-spec.ts`](../backend/test/global-auth-guard.e2e-spec.ts)
+  walks every registered route and fails if a route without `@Public()` answers an
+  unauthenticated request with anything other than `401`.
+
+WebSocket gateways are not covered by `APP_GUARD`; they authenticate in their own
+connection handlers.
+
+---
+
 ## How Permission Resolution Works
 
 Permissions are resolved **from the role claim** in the JWT on every request. There is no

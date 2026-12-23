@@ -210,6 +210,18 @@ import type Redis from 'ioredis';
   providers: [
     AppService,
     CorrelationIdService,
+    // Global guard chain — order matters (see docs/rbac.md):
+    //   1. JwtAuthGuard: every route needs a valid Bearer token unless @Public().
+    //   2. PermissionsGuard: enforces @RequirePermissions() using request.user.
+    //   3. RoleAwareThrottlerGuard: rate limits keyed on the authenticated role.
+    {
+      provide: APP_GUARD,
+      useClass: JwtAuthGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: PermissionsGuard,
+    },
     {
       provide: APP_GUARD,
       useClass: RoleAwareThrottlerGuard,

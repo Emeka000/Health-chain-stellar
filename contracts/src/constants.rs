@@ -81,6 +81,12 @@ pub const TRANSFER_EXPIRY_SECONDS: u64 = 1_800;
 /// complete audit trails for blood unit chain-of-custody.
 pub const MAX_EVENTS_PER_PAGE: u32 = 20;
 
+/// Maximum number of health record versions returned per history page.
+///
+/// `get_record_history` is paginated so a single call never reads an
+/// unbounded number of persistent entries.
+pub const MAX_RECORD_HISTORY_PAGE_SIZE: u32 = 50;
+
 // ── UNIT ID VALIDATION ────────────────────────────────────────────────────────
 
 /// Maximum length of a blood unit ID string.

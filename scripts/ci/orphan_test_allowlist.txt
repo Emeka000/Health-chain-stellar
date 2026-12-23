@@ -1,0 +1,7 @@
+# Known orphan test files (never declared with `mod ...;`, so never compiled).
+# They predate scripts/ci/check_orphan_test_files.py and are reported as
+# warnings only. Wire each one into its crate (or delete it) and remove the
+# line; any orphan not listed here fails the Contracts CI lint job.
+lifebank-soroban/contracts/delivery/src/test.rs
+lifebank-soroban/contracts/payments/src/test_two_party_confirmation.rs
+lifebank-soroban/contracts/temperature/src/test.rs
