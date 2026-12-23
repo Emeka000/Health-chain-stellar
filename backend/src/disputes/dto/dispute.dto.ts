@@ -36,6 +36,14 @@ export class AddNoteDto {
   content: string;
 }
 
+export class AddEvidenceDto {
+  @IsString()
+  type: string;
+
+  @IsString()
+  url: string;
+}
+
 export class AssignDisputeDto {
   @IsString()
   operatorId: string;
