@@ -1,4 +1,4 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 
@@ -8,7 +8,10 @@ import { Repository } from 'typeorm';
 import { NotificationEntity } from '../entities/notification.entity';
 import { NotificationChannel } from '../enums/notification-channel.enum';
 import { NotificationStatus } from '../enums/notification-status.enum';
-import { ProviderFailoverService } from '../providers/provider-failover.service';
+import {
+  ProviderAttemptResult,
+  ProviderFailoverService,
+} from '../providers/provider-failover.service';
 import { NotificationDlqService } from '../services/notification-dlq.service';
 
 export interface NotificationJobData {
@@ -23,6 +26,21 @@ export interface NotificationJobData {
   dlqId?: string;
   /** Set when this job was triggered by the delivery repair cron */
   repairRun?: boolean;
+}
+
+/**
+ * Thrown when every provider in the failover chain failed. Carries the
+ * provider attempt log of the failed run so the `failed` handler can record it
+ * in the DLQ without sending the notification again.
+ */
+export class NotificationDeliveryError extends Error {
+  constructor(
+    message: string,
+    public readonly attempts: ProviderAttemptResult[],
+  ) {
+    super(message);
+    this.name = 'NotificationDeliveryError';
+  }
 }
 
 @Processor('notifications', { concurrency: 5 })
@@ -97,14 +115,21 @@ export class NotificationProcessor extends WorkerHost {
     this.logger.error(
       `All providers failed for job ${job.id} [${channel}]: ${lastError}`,
     );
-    throw new Error(lastError);
+    throw new NotificationDeliveryError(lastError, result.attempts);
   }
 
   /**
-   * Called by BullMQ after all retry attempts are exhausted.
-   * Moves the notification to the DLQ.
+   * Called by BullMQ whenever a job attempt fails. Only acts once all retry
+   * attempts are exhausted, and then moves the notification to the DLQ.
+   * Never re-sends: the provider attempt log comes from the failed run itself.
    */
-  async onFailed(job: Job<NotificationJobData>, error: Error): Promise<void> {
+  @OnWorkerEvent('failed')
+  async onFailed(
+    job: Job<NotificationJobData> | undefined,
+    error: Error,
+  ): Promise<void> {
+    if (!job) return;
+
     const maxAttempts = job.opts.attempts ?? 1;
     if (job.attemptsMade < maxAttempts) return; // still has retries left
 
@@ -112,7 +137,7 @@ export class NotificationProcessor extends WorkerHost {
       `Job ${job.id} definitively failed after ${job.attemptsMade} attempts: ${error.message}`,
     );
 
-    const { notificationId, channel } = job.data;
+    const { notificationId } = job.data;
 
     const notification = await this.notificationRepo.findOne({
       where: { id: notificationId },
@@ -120,24 +145,19 @@ export class NotificationProcessor extends WorkerHost {
 
     if (!notification) return;
 
-    // Re-run failover to capture the final attempt log for DLQ metadata
-    const finalAttemptResult = await this.failoverService.deliver(
-      channel,
-      notification.recipientId,
-      notification.renderedBody ?? '',
-      job.data.variables,
-    );
+    const attempts =
+      error instanceof NotificationDeliveryError ? error.attempts : [];
 
     if (job.data.dlqReplay && job.data.dlqId) {
       // Replay itself failed — reset DLQ entry to PENDING for manual retry
       await this.dlqService.markReplayFailed(job.data.dlqId, error.message);
+      await this.notificationRepo.update(notification.id, {
+        status: NotificationStatus.DLQ,
+        deliveryError: error.message,
+      });
     } else {
       // First-time failure — move to DLQ
-      await this.dlqService.enqueue(
-        notification,
-        finalAttemptResult.attempts,
-        error.message,
-      );
+      await this.dlqService.enqueue(notification, attempts, error.message);
     }
   }
 }

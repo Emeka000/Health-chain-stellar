@@ -17,6 +17,7 @@ import {
 import { IsOptional, IsString } from 'class-validator';
 import { EscalationService } from './escalation.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
+import { PaginationQueryDto } from '../common/pagination';
 
 export class AddEscalationLinksDto {
   @IsOptional()
@@ -38,12 +39,15 @@ export class EscalationController {
   @ApiOperation({ summary: 'Get open' })
   @ApiResponse({ status: 200, description: 'Resource retrieved successfully' })
   @Get('open')
-  getOpen(@Request() req: any) {
-    return this.escalationService.findOpen({
-      userId: req.user?.id ?? req.user?.sub ?? 'unknown',
-      role: req.user?.role,
-      organizationId: req.user?.organizationId ?? null,
-    });
+  getOpen(@Request() req: any, @Query() pagination: PaginationQueryDto) {
+    return this.escalationService.findOpen(
+      {
+        userId: req.user?.id ?? req.user?.sub ?? 'unknown',
+        role: req.user?.role,
+        organizationId: req.user?.organizationId ?? null,
+      },
+      { page: pagination?.page, pageSize: pagination?.pageSize },
+    );
   }
 
   @ApiOperation({ summary: 'Get request :requestId' })

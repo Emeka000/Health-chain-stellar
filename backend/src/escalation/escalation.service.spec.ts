@@ -1,6 +1,8 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { NotFoundException } from '@nestjs/common';
+import { FindOperator } from 'typeorm';
 
 import { EscalationService } from './escalation.service';
 import { EscalationEntity } from './entities/escalation.entity';
@@ -24,10 +26,18 @@ describe('EscalationService', () => {
       ...payload,
     })),
   };
+  const timelineQb = {
+    innerJoin: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    orderBy: jest.fn().mockReturnThis(),
+    limit: jest.fn().mockReturnThis(),
+    getMany: jest.fn(),
+  };
   const timelineRepo = {
     create: jest.fn((payload) => payload),
     save: jest.fn(async (payload) => payload),
     find: jest.fn(),
+    createQueryBuilder: jest.fn(() => timelineQb),
   };
   const incidentReviewRepo = {
     findOne: jest.fn(),
@@ -205,5 +215,117 @@ describe('EscalationService', () => {
       }),
     ).rejects.toThrow('Cross-tenant escalation access denied');
     expect(securityEventLogger.logEvent).toHaveBeenCalled();
+  });
+
+  describe('findOpen', () => {
+    it('filters unacknowledged OPEN/EXHAUSTED escalations by hospital in the query, with a bounded page', async () => {
+      escalationRepo.find.mockResolvedValue([]);
+
+      await service.findOpen(
+        { userId: 'u', role: 'hospital', organizationId: 'hospital-a' },
+        { page: 2, pageSize: 10_000 },
+      );
+
+      const options = escalationRepo.find.mock.calls[0][0];
+      expect(options.where.acknowledgedAt).toBeInstanceOf(FindOperator);
+      expect(options.where.acknowledgedAt.type).toBe('isNull');
+      expect(options.where.status.type).toBe('in');
+      expect(options.where.status.value).toEqual(['OPEN', 'EXHAUSTED']);
+      expect(options.where.hospitalId).toBe('hospital-a');
+      expect(options.take).toBe(100);
+      expect(options.skip).toBe(100);
+    });
+
+    it('does not filter by hospital for admins', async () => {
+      escalationRepo.find.mockResolvedValue([]);
+
+      await service.findOpen({ userId: 'admin', role: 'admin' });
+
+      const options = escalationRepo.find.mock.calls[0][0];
+      expect(options.where).not.toHaveProperty('hospitalId');
+    });
+
+    it('returns nothing for a non-admin without an organization', async () => {
+      await expect(
+        service.findOpen({ userId: 'rider', role: 'rider', organizationId: null }),
+      ).resolves.toEqual([]);
+      expect(escalationRepo.find).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('getTimeline', () => {
+    it.each([['hospital-a'], ['hospital-b']])(
+      'scopes unfiltered calls for %s to its own organization in the query',
+      async (organizationId) => {
+        timelineQb.getMany.mockResolvedValue([]);
+
+        await service.getTimeline({
+          actor: { userId: 'u', role: 'hospital', organizationId },
+        });
+
+        expect(timelineQb.innerJoin).toHaveBeenCalledWith(
+          EscalationEntity,
+          'escalation',
+          'escalation.id = timeline.escalationId',
+        );
+        expect(timelineQb.where).toHaveBeenCalledWith(
+          'escalation.hospitalId = :hospitalId',
+          { hospitalId: organizationId },
+        );
+        expect(timelineRepo.find).not.toHaveBeenCalled();
+      },
+    );
+
+    it('returns no rows to a user without an organization', async () => {
+      const rows = await service.getTimeline({
+        actor: { userId: 'rider', role: 'rider', organizationId: null },
+      });
+
+      expect(rows).toEqual([]);
+      expect(timelineRepo.find).not.toHaveBeenCalled();
+      expect(timelineRepo.createQueryBuilder).not.toHaveBeenCalled();
+    });
+
+    it('lets an admin list across tenants', async () => {
+      timelineRepo.find.mockResolvedValue([{ id: 't1' }, { id: 't2' }]);
+
+      const rows = await service.getTimeline({
+        actor: { userId: 'admin', role: 'admin' },
+      });
+
+      expect(rows).toHaveLength(2);
+      expect(timelineRepo.find).toHaveBeenCalledWith({
+        order: { createdAt: 'DESC' },
+        take: 200,
+      });
+    });
+
+    it('returns 404 and no timeline rows for an unknown escalationId', async () => {
+      escalationRepo.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.getTimeline({
+          escalationId: 'missing',
+          actor: { userId: 'u', role: 'hospital', organizationId: 'hospital-a' },
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(timelineRepo.find).not.toHaveBeenCalled();
+    });
+
+    it('rejects a filtered call for another organization', async () => {
+      escalationRepo.findOne.mockResolvedValue({
+        id: 'esc-b',
+        requestId: 'req-b',
+        hospitalId: 'hospital-b',
+      });
+
+      await expect(
+        service.getTimeline({
+          escalationId: 'esc-b',
+          actor: { userId: 'u', role: 'hospital', organizationId: 'hospital-a' },
+        }),
+      ).rejects.toThrow();
+      expect(timelineRepo.find).not.toHaveBeenCalled();
+    });
   });
 });

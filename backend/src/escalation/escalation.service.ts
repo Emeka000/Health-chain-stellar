@@ -1,6 +1,6 @@
 import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { LessThanOrEqual, Repository } from 'typeorm';
+import { In, IsNull, LessThanOrEqual, Repository } from 'typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 
 import { EscalationEntity } from './entities/escalation.entity';
@@ -148,12 +148,47 @@ export class EscalationService {
     return escalation;
   }
 
-  async findOpen(actor: TenantActorContext): Promise<EscalationEntity[]> {
-    const rows = await this.repo.find({
-      where: { acknowledgedAt: null as any },
+  /**
+   * Statuses listed as "open": every escalation nobody has acknowledged yet.
+   * EXHAUSTED escalations are included on purpose: their policy chain has run
+   * out, so they no longer escalate on their own, but they are still
+   * unacknowledged and responders must still see and act on them.
+   */
+  static readonly OPEN_STATUSES: ReadonlyArray<EscalationEntity['status']> = [
+    'OPEN',
+    'EXHAUSTED',
+  ];
+
+  static readonly DEFAULT_OPEN_PAGE_SIZE = 25;
+  static readonly MAX_OPEN_PAGE_SIZE = 100;
+
+  async findOpen(
+    actor: TenantActorContext,
+    pagination: { page?: number; pageSize?: number } = {},
+  ): Promise<EscalationEntity[]> {
+    const isAdmin = this.isAdmin(actor);
+    if (!isAdmin && !actor.organizationId) return [];
+
+    const page = Math.max(1, Math.floor(pagination.page ?? 1));
+    const pageSize = Math.min(
+      EscalationService.MAX_OPEN_PAGE_SIZE,
+      Math.max(
+        1,
+        Math.floor(pagination.pageSize ?? EscalationService.DEFAULT_OPEN_PAGE_SIZE),
+      ),
+    );
+
+    return this.repo.find({
+      where: {
+        acknowledgedAt: IsNull(),
+        status: In([...EscalationService.OPEN_STATUSES]),
+        // Tenant scoping happens in SQL; admins see every hospital.
+        ...(isAdmin ? {} : { hospitalId: actor.organizationId as string }),
+      },
       order: { createdAt: 'DESC' },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
     });
-    return rows.filter((row) => this.hasAccess(actor, row));
   }
 
   async findByRequest(
@@ -172,7 +207,7 @@ export class EscalationService {
     const openEscalations = await this.repo.find({
       where: {
         status: 'OPEN',
-        acknowledgedAt: null as any,
+        acknowledgedAt: IsNull(),
         nextEscalationAt: LessThanOrEqual(now),
       },
       order: { createdAt: 'ASC' },
@@ -259,7 +294,8 @@ export class EscalationService {
       const escalation = await this.repo.findOne({
         where: { id: query.escalationId },
       });
-      if (escalation) await this.assertEscalationAccess(query.actor, escalation, 'timeline');
+      if (!escalation) throw new NotFoundException('Escalation not found');
+      await this.assertEscalationAccess(query.actor, escalation, 'timeline');
       return this.timelineRepo.find({
         where: { escalationId: query.escalationId },
         order: { createdAt: 'ASC' },
@@ -267,6 +303,9 @@ export class EscalationService {
     }
     if (query.requestId) {
       const rows = await this.repo.find({ where: { requestId: query.requestId } });
+      if (rows.length === 0) {
+        throw new NotFoundException('No escalations found for this request');
+      }
       for (const row of rows) {
         await this.assertEscalationAccess(query.actor, row, 'timeline');
       }
@@ -275,7 +314,27 @@ export class EscalationService {
         order: { createdAt: 'ASC' },
       });
     }
-    return this.timelineRepo.find({ order: { createdAt: 'DESC' }, take: 200 });
+
+    // Unfiltered: admins may list across tenants; everyone else is scoped
+    // to escalations of their own organization, in the query itself.
+    if (this.isAdmin(query.actor)) {
+      return this.timelineRepo.find({ order: { createdAt: 'DESC' }, take: 200 });
+    }
+    if (!query.actor.organizationId) return [];
+
+    return this.timelineRepo
+      .createQueryBuilder('timeline')
+      .innerJoin(
+        EscalationEntity,
+        'escalation',
+        'escalation.id = timeline.escalationId',
+      )
+      .where('escalation.hospitalId = :hospitalId', {
+        hospitalId: query.actor.organizationId,
+      })
+      .orderBy('timeline.createdAt', 'DESC')
+      .limit(200)
+      .getMany();
   }
 
   private resolveRecipient(
@@ -374,6 +433,10 @@ export class EscalationService {
       metadata: input.metadata ?? null,
     });
     await this.timelineRepo.save(timeline);
+  }
+
+  private isAdmin(actor: TenantActorContext): boolean {
+    return (actor.role ?? '').toLowerCase() === 'admin';
   }
 
   private hasAccess(actor: TenantActorContext, escalation: EscalationEntity): boolean {
