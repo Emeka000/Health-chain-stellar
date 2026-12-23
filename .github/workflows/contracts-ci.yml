@@ -1,0 +1,158 @@
+name: Contracts CI
+
+# Merge gate for the Soroban contracts (lifebank-soroban/ workspace and the
+# root contracts/ crate).
+#
+# NOTE: Branch protection on `main` must list the `Contracts CI (required)` job
+# as a required status check, so a PR that breaks compilation, tests or the
+# contract lints cannot be merged. Configure it under Settings -> Branches ->
+# Branch protection rules, or run `scripts/ci/require-contracts-check.sh`.
+#
+# The workflow runs on every pull request (no path filter) so the required
+# check always reports a status; a path-filtered required check would stay
+# pending forever on PRs that do not touch the contracts.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: contracts-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # lifebank-soroban is on soroban-sdk 23 and builds with this toolchain.
+  LIFEBANK_RUST_VERSION: '1.85.1'
+  # The root contracts/ crate is on soroban-sdk 27, which needs Rust >= 1.91.
+  HEALTHCHAIN_RUST_VERSION: '1.91.0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Contract lints (fn name length, orphan tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Contract function names are at most 32 characters
+        run: python3 scripts/ci/check_contract_fn_names.py
+
+      - name: Every test file is declared as a module
+        run: python3 scripts/ci/check_orphan_test_files.py
+
+  check-lifebank:
+    name: Lifebank cargo check (--workspace --all-targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.LIFEBANK_RUST_VERSION }}
+          cache-workspaces: lifebank-soroban
+          # The action defaults RUSTFLAGS to `-D warnings`; this gate is about
+          # compilation and tests, not warnings.
+          rustflags: ''
+
+      # Compile each package on its own so every broken crate is reported by
+      # name instead of stopping at the first failure.
+      - name: Check each package
+        working-directory: lifebank-soroban
+        run: |
+          failed=""
+          for pkg in $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name'); do
+            echo "::group::$pkg"
+            if ! cargo check -p "$pkg" --all-targets; then
+              failed="$failed $pkg"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::Packages failed to compile:$failed"
+            exit 1
+          fi
+
+      - name: Check workspace
+        working-directory: lifebank-soroban
+        run: cargo check --workspace --all-targets
+
+  test-lifebank:
+    name: Lifebank cargo test (--workspace)
+    runs-on: ubuntu-latest
+    needs: check-lifebank
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.LIFEBANK_RUST_VERSION }}
+          cache-workspaces: lifebank-soroban
+          # The action defaults RUSTFLAGS to `-D warnings`; this gate is about
+          # compilation and tests, not warnings.
+          rustflags: ''
+
+      - name: Run tests
+        working-directory: lifebank-soroban
+        run: cargo test --workspace
+
+  healthchain:
+    name: HealthChain cargo check + test (contracts/)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: ${{ env.HEALTHCHAIN_RUST_VERSION }}
+          cache-workspaces: contracts
+          # The action defaults RUSTFLAGS to `-D warnings`; this gate is about
+          # compilation and tests, not warnings.
+          rustflags: ''
+
+      - name: Check all targets
+        working-directory: contracts
+        run: cargo check --workspace --all-targets
+
+      - name: Run tests
+        working-directory: contracts
+        run: cargo test --workspace
+
+  # Single, stable job name to mark as required in branch protection. It fails
+  # unless every job above succeeded, so adding or renaming jobs here does not
+  # require touching the branch protection settings.
+  required:
+    name: Contracts CI (required)
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [lint, check-lifebank, test-lifebank, healthchain]
+
+    steps:
+      - name: All contract checks passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != "success" ]; then
+              echo "::error::A required contracts job did not succeed ($result)"
+              exit 1
+            fi
+          done

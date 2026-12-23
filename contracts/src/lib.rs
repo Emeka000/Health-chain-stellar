@@ -601,6 +601,11 @@ pub enum DataKey {
     RequestDedup(Symbol),
     /// Payment stats recorded flag: payment_id -> bool (prevents double-counting)
     PaymentRecorded(u64),
+    // ── Health record versioning (#2003) ───────────────────────────────────
+    /// Latest health record version number for a patient: patient -> u32
+    HealthRecordVersion(Address),
+    /// Health record version entry: (patient, version) -> RecordVersion
+    HealthRecordHistory(Address, u32),
 }
 
 /// Metadata for paginated custody trail
@@ -624,6 +629,23 @@ pub struct RecordMetadata {
     pub stored_at: u64,
 }
 
+/// One entry in a patient's health record version history.
+///
+/// Version 1 is written by `store_record`; every `update_record` call appends
+/// the next version, so prior hashes are never lost.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordVersion {
+    /// Monotonically increasing version number, starting at 1.
+    pub version: u32,
+    /// Cryptographic hash of the encrypted record reference for this version.
+    pub hash: BytesN<32>,
+    /// Ledger timestamp when this version was written.
+    pub updated_at: u64,
+    /// Address that authorized this version (always the patient).
+    pub updated_by: Address,
+}
+
 // Re-export storage lifecycle types for external consumers
 pub use storage_lifecycle::{
     archive_custody_events, archive_unit_history, bump_all_registries, bump_record,
@@ -635,9 +657,9 @@ pub use storage_lifecycle::{
 // Re-export constants for internal use
 pub(crate) use constants::{
     HEX_HASH_LENGTH, MAX_BATCH_EXPIRY_SIZE, MAX_BATCH_SIZE, MAX_DELIVERY_ADDRESS_LENGTH,
-    MAX_EVENTS_PER_PAGE, MAX_QUANTITY_ML, MAX_REQUEST_ML, MAX_SHELF_LIFE_DAYS, MAX_UNIT_ID_LENGTH,
-    MIN_QUANTITY_ML, MIN_REQUEST_ML, MIN_SHELF_LIFE_DAYS, NOMINATION_EXPIRY_SECONDS,
-    SECONDS_PER_DAY, TRANSFER_EXPIRY_SECONDS,
+    MAX_EVENTS_PER_PAGE, MAX_QUANTITY_ML, MAX_RECORD_HISTORY_PAGE_SIZE, MAX_REQUEST_ML,
+    MAX_SHELF_LIFE_DAYS, MAX_UNIT_ID_LENGTH, MIN_QUANTITY_ML, MIN_REQUEST_ML, MIN_SHELF_LIFE_DAYS,
+    NOMINATION_EXPIRY_SECONDS, SECONDS_PER_DAY, TRANSFER_EXPIRY_SECONDS,
 };
 
 /// Pending SuperAdmin nomination entry.
@@ -2453,6 +2475,47 @@ pub(crate) fn append_to_custody_trail(env: &Env, unit_id: u64, event_id: String)
     }
 
     env.storage().persistent().set(&meta_key, &metadata);
+}
+
+/// Write a health record version entry and its "latest version" pointer,
+/// extending the TTL of both (#2003).
+pub(crate) fn write_record_version(env: &Env, patient: &Address, entry: &RecordVersion) {
+    let history_key = DataKey::HealthRecordHistory(patient.clone(), entry.version);
+    let version_key = DataKey::HealthRecordVersion(patient.clone());
+
+    env.storage().persistent().set(&history_key, entry);
+    env.storage().persistent().set(&version_key, &entry.version);
+
+    storage_lifecycle::bump_record(env, &history_key);
+    storage_lifecycle::bump_record(env, &version_key);
+}
+
+/// Return the latest health record version for `patient`.
+///
+/// Records stored before versioning existed have no version pointer; for those
+/// the current `RecordMetadata` is treated as version 1 and backfilled into the
+/// history so that the prior hash is preserved by the first `update_record`.
+pub(crate) fn latest_record_version(
+    env: &Env,
+    patient: &Address,
+    metadata: &RecordMetadata,
+) -> u32 {
+    if let Some(version) = env
+        .storage()
+        .persistent()
+        .get::<DataKey, u32>(&DataKey::HealthRecordVersion(patient.clone()))
+    {
+        return version;
+    }
+
+    let entry = RecordVersion {
+        version: 1,
+        hash: metadata.record_hash.clone(),
+        updated_at: metadata.stored_at,
+        updated_by: patient.clone(),
+    };
+    write_record_version(env, patient, &entry);
+    1
 }
 
 #[contractimpl]
@@ -4584,6 +4647,18 @@ impl HealthChainContract {
         // Extend TTL for the access entry.
         storage_lifecycle::bump_record(&env, &DataKey::HealthRecordAccess(patient.clone(), patient.clone()));
 
+        // The initial hash is version 1 of the record history (#2003).
+        write_record_version(
+            &env,
+            &patient,
+            &RecordVersion {
+                version: 1,
+                hash: record_hash.clone(),
+                updated_at: metadata.stored_at,
+                updated_by: patient.clone(),
+            },
+        );
+
         env.events().publish(
             (
                 symbol_short!("health"),
@@ -4724,6 +4799,144 @@ impl HealthChainContract {
         );
 
         Ok(())
+    }
+
+    /// Replace the patient's current health record hash with `new_hash`,
+    /// bumping the record version. Only the patient may update their own
+    /// record; a signature from `patient` is required.
+    ///
+    /// The previous hash is preserved in the version history
+    /// (`HealthRecordHistory(patient, version)`) and can be read back with
+    /// `get_record_history`. Returns the new version number and emits a
+    /// `record_updated` event for audit purposes.
+    ///
+    /// Returns `Error::RecordNotFound` if no record has been stored yet, and
+    /// `Error::InvalidInput` if `new_hash` equals the current hash.
+    pub fn update_record(
+        env: Env,
+        patient: Address,
+        new_hash: BytesN<32>,
+    ) -> Result<u32, Error> {
+        patient.require_auth();
+
+        let record_key = DataKey::HealthRecord(patient.clone());
+        let metadata: RecordMetadata = env
+            .storage()
+            .persistent()
+            .get(&record_key)
+            .ok_or(Error::RecordNotFound)?;
+
+        // A no-op update would add a history entry without any change.
+        if metadata.record_hash == new_hash {
+            return Err(Error::InvalidInput);
+        }
+
+        let current_version = latest_record_version(&env, &patient, &metadata);
+        let new_version = current_version
+            .checked_add(1)
+            .ok_or(Error::ArithmeticError)?;
+        let updated_at = env.ledger().timestamp();
+
+        let updated = RecordMetadata {
+            record_hash: new_hash.clone(),
+            stored_at: updated_at,
+        };
+        env.storage().persistent().set(&record_key, &updated);
+
+        // Extend TTL so the record survives past the default ledger TTL (fix #1430).
+        storage_lifecycle::bump_record(&env, &record_key);
+        storage_lifecycle::bump_record(
+            &env,
+            &DataKey::HealthRecordAccess(patient.clone(), patient.clone()),
+        );
+
+        write_record_version(
+            &env,
+            &patient,
+            &RecordVersion {
+                version: new_version,
+                hash: new_hash,
+                updated_at,
+                updated_by: patient.clone(),
+            },
+        );
+
+        env.events().publish(
+            (
+                symbol_short!("health"),
+                Symbol::new(&env, "record_updated"),
+                symbol_short!("v1"),
+            ),
+            (patient, new_version, updated_at),
+        );
+
+        Ok(new_version)
+    }
+
+    /// Return one page of `patient`'s health record version history, ordered
+    /// oldest to newest. `caller` must authenticate and pass the same access
+    /// check as `get_record` (the patient, or a provider granted access).
+    ///
+    /// `page` is zero-based. `page_size` must be between 1 and
+    /// `MAX_RECORD_HISTORY_PAGE_SIZE`, otherwise `Error::InvalidInput` is
+    /// returned. A page past the end returns `Error::PageNotFound`.
+    pub fn get_record_history(
+        env: Env,
+        caller: Address,
+        patient: Address,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<RecordVersion>, Error> {
+        caller.require_auth();
+
+        // Same ordering as get_record: existence first so a missing record
+        // does not leak access-control state.
+        let metadata: RecordMetadata = env
+            .storage()
+            .persistent()
+            .get(&DataKey::HealthRecord(patient.clone()))
+            .ok_or(Error::RecordNotFound)?;
+
+        if !Self::verify_access(env.clone(), patient.clone(), caller.clone()) {
+            return Err(Error::Unauthorized);
+        }
+
+        if page_size == 0 || page_size > MAX_RECORD_HISTORY_PAGE_SIZE {
+            return Err(Error::InvalidInput);
+        }
+
+        let latest = latest_record_version(&env, &patient, &metadata);
+
+        // Versions are 1-based; page `n` covers versions
+        // [n * page_size + 1, (n + 1) * page_size].
+        let start = (page as u64) * (page_size as u64) + 1;
+        if start > latest as u64 {
+            return Err(Error::PageNotFound);
+        }
+        let end = core::cmp::min(start + page_size as u64 - 1, latest as u64);
+
+        let mut versions: Vec<RecordVersion> = Vec::new(&env);
+        for version in (start as u32)..=(end as u32) {
+            let key = DataKey::HealthRecordHistory(patient.clone(), version);
+            let entry: RecordVersion = env
+                .storage()
+                .persistent()
+                .get(&key)
+                .ok_or(Error::RecordNotFound)?;
+            storage_lifecycle::bump_record(&env, &key);
+            versions.push_back(entry);
+        }
+
+        env.events().publish(
+            (
+                symbol_short!("health"),
+                Symbol::new(&env, "history_accessed"),
+                symbol_short!("v1"),
+            ),
+            (patient, caller),
+        );
+
+        Ok(versions)
     }
 
     /// Add a blood unit to inventory (legacy function for testing).
@@ -6000,6 +6213,309 @@ mod test {
         // No record has been stored; even the patient cannot retrieve one.
         env.mock_all_auths();
         client.get_record(&patient, &patient);
+    }
+
+    // ── Health record versioning (#2003, #2004) ─────────────────────────────
+
+    #[test]
+    fn test_update_record_increments_version_and_preserves_prior_hash() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        let hash_v1 = BytesN::from_array(&env, &[1u8; 32]);
+        let hash_v2 = BytesN::from_array(&env, &[2u8; 32]);
+        let hash_v3 = BytesN::from_array(&env, &[3u8; 32]);
+
+        env.ledger().set_timestamp(1_000);
+        client.store_record(&patient, &hash_v1);
+
+        env.ledger().set_timestamp(2_000);
+        assert_eq!(client.update_record(&patient, &hash_v2), 2);
+
+        env.ledger().set_timestamp(3_000);
+        assert_eq!(client.update_record(&patient, &hash_v3), 3);
+
+        // get_record returns the latest hash.
+        assert_eq!(client.get_record(&patient, &patient), hash_v3);
+
+        let history = client.get_record_history(&patient, &patient, &0, &10);
+        assert_eq!(history.len(), 3);
+        assert_eq!(
+            history.get(0).unwrap(),
+            RecordVersion {
+                version: 1,
+                hash: hash_v1,
+                updated_at: 1_000,
+                updated_by: patient.clone(),
+            }
+        );
+        assert_eq!(
+            history.get(1).unwrap(),
+            RecordVersion {
+                version: 2,
+                hash: hash_v2,
+                updated_at: 2_000,
+                updated_by: patient.clone(),
+            }
+        );
+        assert_eq!(
+            history.get(2).unwrap(),
+            RecordVersion {
+                version: 3,
+                hash: hash_v3,
+                updated_at: 3_000,
+                updated_by: patient.clone(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_update_record_emits_record_updated_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        client.store_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+        client.update_record(&patient, &BytesN::from_array(&env, &[2u8; 32]));
+
+        let events = env.events().all();
+        let last_event = events.events().last().unwrap();
+        let topics = match &last_event.body {
+            soroban_sdk::xdr::ContractEventBody::V0(v0) => &v0.topics,
+            _ => panic!("unexpected contract event version"),
+        };
+        assert_eq!(topics.len(), 3);
+        assert_eq!(
+            Symbol::try_from_val(&env, topics.get(0).unwrap()).unwrap(),
+            symbol_short!("health")
+        );
+        assert_eq!(
+            Symbol::try_from_val(&env, topics.get(1).unwrap()).unwrap(),
+            Symbol::new(&env, "record_updated")
+        );
+        assert_eq!(
+            Symbol::try_from_val(&env, topics.get(2).unwrap()).unwrap(),
+            symbol_short!("v1")
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_update_record_requires_patient_auth() {
+        let env = Env::default();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+
+        env.mock_all_auths();
+        client.store_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+
+        // Clear mocked auths: the patient's signature is now missing.
+        env.set_auths(&[]);
+        client.update_record(&patient, &BytesN::from_array(&env, &[2u8; 32]));
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #36)")] // RecordNotFound
+    fn test_update_record_without_existing_record_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        client.update_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #41)")] // InvalidInput
+    fn test_update_record_with_same_hash_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        let hash = BytesN::from_array(&env, &[1u8; 32]);
+        client.store_record(&patient, &hash);
+        client.update_record(&patient, &hash);
+    }
+
+    #[test]
+    fn test_get_record_history_allows_granted_provider() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        let provider = Address::generate(&env);
+        client.store_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+        client.update_record(&patient, &BytesN::from_array(&env, &[2u8; 32]));
+        client.grant_access(&patient, &provider);
+
+        let history = client.get_record_history(&provider, &patient, &0, &10);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.get(0).unwrap().version, 1);
+        assert_eq!(history.get(1).unwrap().version, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #1)")] // Unauthorized
+    fn test_get_record_history_denies_unauthorized_provider() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        client.store_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+
+        client.get_record_history(&stranger, &patient, &0, &10);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #1)")] // Unauthorized
+    fn test_get_record_history_denies_revoked_provider() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        let provider = Address::generate(&env);
+        client.store_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+        client.grant_access(&patient, &provider);
+        client.revoke_access(&patient, &provider);
+
+        client.get_record_history(&provider, &patient, &0, &10);
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #36)")] // RecordNotFound
+    fn test_get_record_history_without_record_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        client.get_record_history(&patient, &patient, &0, &10);
+    }
+
+    #[test]
+    fn test_get_record_history_paginates_oldest_to_newest() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        client.store_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+        for i in 2u8..=5 {
+            client.update_record(&patient, &BytesN::from_array(&env, &[i; 32]));
+        }
+
+        // 5 versions, page size 2 -> pages [1,2], [3,4], [5].
+        let page0 = client.get_record_history(&patient, &patient, &0, &2);
+        let page1 = client.get_record_history(&patient, &patient, &1, &2);
+        let page2 = client.get_record_history(&patient, &patient, &2, &2);
+
+        assert_eq!(page0.len(), 2);
+        assert_eq!(page0.get(0).unwrap().version, 1);
+        assert_eq!(page0.get(1).unwrap().version, 2);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1.get(0).unwrap().version, 3);
+        assert_eq!(page1.get(1).unwrap().version, 4);
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2.get(0).unwrap().version, 5);
+        assert_eq!(
+            page2.get(0).unwrap().hash,
+            BytesN::from_array(&env, &[5u8; 32])
+        );
+    }
+
+    #[test]
+    fn test_get_record_history_page_out_of_range_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        client.store_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+        client.update_record(&patient, &BytesN::from_array(&env, &[2u8; 32]));
+
+        let result = client.try_get_record_history(&patient, &patient, &1, &2);
+        assert_eq!(result, Err(Ok(Error::PageNotFound)));
+
+        let result = client.try_get_record_history(&patient, &patient, &u32::MAX, &2);
+        assert_eq!(result, Err(Ok(Error::PageNotFound)));
+    }
+
+    #[test]
+    fn test_get_record_history_rejects_invalid_page_size() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        client.store_record(&patient, &BytesN::from_array(&env, &[1u8; 32]));
+
+        let result = client.try_get_record_history(&patient, &patient, &0, &0);
+        assert_eq!(result, Err(Ok(Error::InvalidInput)));
+
+        let result = client.try_get_record_history(
+            &patient,
+            &patient,
+            &0,
+            &(MAX_RECORD_HISTORY_PAGE_SIZE + 1),
+        );
+        assert_eq!(result, Err(Ok(Error::InvalidInput)));
+    }
+
+    #[test]
+    fn test_update_record_backfills_legacy_record_without_history() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(HealthChainContract, ());
+        let client = HealthChainContractClient::new(&env, &contract_id);
+
+        let patient = Address::generate(&env);
+        let legacy_hash = BytesN::from_array(&env, &[9u8; 32]);
+
+        // Simulate a record written before versioning existed: metadata only.
+        env.as_contract(&contract_id, || {
+            env.storage().persistent().set(
+                &DataKey::HealthRecord(patient.clone()),
+                &RecordMetadata {
+                    record_hash: legacy_hash.clone(),
+                    stored_at: 0,
+                },
+            );
+            env.storage().persistent().set(
+                &DataKey::HealthRecordAccess(patient.clone(), patient.clone()),
+                &true,
+            );
+        });
+
+        assert_eq!(
+            client.update_record(&patient, &BytesN::from_array(&env, &[10u8; 32])),
+            2
+        );
+
+        let history = client.get_record_history(&patient, &patient, &0, &10);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.get(0).unwrap().hash, legacy_hash);
+        assert_eq!(history.get(1).unwrap().version, 2);
     }
 
     #[test]
