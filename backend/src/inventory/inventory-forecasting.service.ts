@@ -1,17 +1,20 @@
 import { InjectQueue } from '@nestjs/bullmq';
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 
+import Redis from 'ioredis';
 import { Queue } from 'bullmq';
 import { Repository, MoreThanOrEqual } from 'typeorm';
 
+import { runSingletonJob } from '../common/utils/singleton-job.util';
 import { BloodRequestEntity } from '../blood-requests/entities/blood-request.entity';
 import { DonationEntity } from '../donations/entities/donation.entity';
 import { InventoryLowEvent } from '../events/inventory-low.event';
 import { OrderEntity } from '../orders/entities/order.entity';
+import { REDIS_CLIENT } from '../redis/redis.constants';
 
 import { InventoryEntity } from './entities/inventory.entity';
 import {
@@ -20,6 +23,8 @@ import {
   ForecastThreshold,
 } from './interfaces/forecast.interface';
 import { forecastHoltWinters } from './services/holt-winters';
+
+const INVENTORY_FORECAST_LOCK_TTL_MS = 60 * 60 * 1000;
 
 @Injectable()
 export class InventoryForecastingService {
@@ -42,6 +47,7 @@ export class InventoryForecastingService {
     private readonly eventEmitter: EventEmitter2,
     private readonly configService: ConfigService,
     @InjectQueue('donor-outreach') private readonly outreachQueue: Queue,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {
     this.defaultThreshold = Number(
       this.configService.get<number>('INVENTORY_FORECAST_THRESHOLD_DAYS', 3),
@@ -143,7 +149,17 @@ export class InventoryForecastingService {
   }
 
   @Cron(process.env.INVENTORY_FORECAST_CRON || CronExpression.EVERY_6_HOURS)
-  async runForecast() {
+  async runForecast(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'inventory-forecast',
+      INVENTORY_FORECAST_LOCK_TTL_MS,
+      () => this.executeForecast(),
+    );
+  }
+
+  private async executeForecast(): Promise<void> {
     this.logger.log('Running inventory forecast');
 
     try {

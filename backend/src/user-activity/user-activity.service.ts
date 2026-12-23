@@ -1,9 +1,12 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
+import Redis from 'ioredis';
 
 import { Between, LessThan, MoreThan, Repository } from 'typeorm';
 
+import { runSingletonJob } from '../common/utils/singleton-job.util';
+import { REDIS_CLIENT } from '../redis/redis.constants';
 import { ActivityQueryDto } from './dto/activity-query.dto';
 import { UserActivityEntity } from './entities/user-activity.entity';
 import { ActivityType } from './enums/activity-type.enum';
@@ -12,6 +15,8 @@ export interface ActivityRequestContext {
   ipAddress?: string | null;
   userAgent?: string | null;
 }
+
+const ACTIVITY_CLEANUP_LOCK_TTL_MS = 30 * 60 * 1000;
 
 @Injectable()
 export class UserActivityService {
@@ -22,6 +27,7 @@ export class UserActivityService {
   constructor(
     @InjectRepository(UserActivityEntity)
     private readonly activityRepository: Repository<UserActivityEntity>,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
   async logActivity(params: {
@@ -143,8 +149,23 @@ export class UserActivityService {
     return [csvHeader, ...csvRows].join('\n');
   }
 
+  /** Returns rows deleted by this replica, or 0 if another replica ran the cleanup. */
   @Cron(CronExpression.EVERY_DAY_AT_1AM)
   async cleanupOldActivities(): Promise<number> {
+    let deleted = 0;
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'user-activity-cleanup',
+      ACTIVITY_CLEANUP_LOCK_TTL_MS,
+      async () => {
+        deleted = await this.deleteExpiredActivities();
+      },
+    );
+    return deleted;
+  }
+
+  private async deleteExpiredActivities(): Promise<number> {
     const cutoffDate = new Date();
     cutoffDate.setDate(
       cutoffDate.getDate() - UserActivityService.RETENTION_DAYS,

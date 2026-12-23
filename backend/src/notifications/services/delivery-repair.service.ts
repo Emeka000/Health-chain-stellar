@@ -1,13 +1,18 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import Redis from 'ioredis';
 import { Queue } from 'bullmq';
 import { LessThan, Repository } from 'typeorm';
 
+import { runSingletonJob } from '../../common/utils/singleton-job.util';
+import { REDIS_CLIENT } from '../../redis/redis.constants';
 import { NotificationEntity } from '../entities/notification.entity';
 import { NotificationStatus } from '../enums/notification-status.enum';
 import { NotificationJobData } from '../processors/notification.processor';
+
+const REPAIR_LOCK_TTL_MS = 4 * 60 * 1000;
 
 /**
  * Periodically scans for notifications stuck in PENDING state
@@ -26,14 +31,26 @@ export class DeliveryRepairService {
     private readonly notificationRepo: Repository<NotificationEntity>,
     @InjectQueue('notifications')
     private readonly notificationsQueue: Queue,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
   /**
    * Runs every 5 minutes. Finds PENDING notifications older than the stuck
-   * threshold and re-enqueues them with a repair job tag.
+   * threshold and re-enqueues them with a repair job tag. Runs on one replica
+   * per tick.
    */
   @Cron(CronExpression.EVERY_5_MINUTES)
   async repairStuckNotifications(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'notification-delivery-repair',
+      REPAIR_LOCK_TTL_MS,
+      () => this.executeRepair(),
+    );
+  }
+
+  private async executeRepair(): Promise<void> {
     const cutoff = new Date(Date.now() - this.stuckThresholdMs);
 
     const stuck = await this.notificationRepo.find({

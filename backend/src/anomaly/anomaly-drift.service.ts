@@ -1,9 +1,12 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, MoreThan } from 'typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import Redis from 'ioredis';
 
+import { runSingletonJob } from '../common/utils/singleton-job.util';
+import { REDIS_CLIENT } from '../redis/redis.constants';
 import { AnomalyIncidentEntity } from './entities/anomaly-incident.entity';
 import { AnomalyType, AnomalySeverity, AnomalyStatus } from './enums/anomaly-type.enum';
 
@@ -37,6 +40,7 @@ export interface ShadowScoringResult {
 
 const CURRENT_MODEL_VERSION = '1.0.0';
 const DRIFT_CONFIDENCE_THRESHOLD = 2.0; // z-score threshold (2 std devs)
+const DRIFT_EVALUATION_LOCK_TTL_MS = 60 * 60 * 1000;
 
 @Injectable()
 export class AnomalyDriftService {
@@ -52,11 +56,22 @@ export class AnomalyDriftService {
     @InjectRepository(AnomalyIncidentEntity)
     private readonly anomalyRepo: Repository<AnomalyIncidentEntity>,
     private readonly eventEmitter: EventEmitter2,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
-  /** Run drift evaluation every 6 hours */
+  /** Run drift evaluation every 6 hours (once across all replicas) */
   @Cron(CronExpression.EVERY_6_HOURS)
   async runDriftEvaluation(): Promise<void> {
+    await runSingletonJob(
+      this.redis,
+      this.logger,
+      'anomaly-drift-evaluation',
+      DRIFT_EVALUATION_LOCK_TTL_MS,
+      () => this.executeDriftEvaluation(),
+    );
+  }
+
+  private async executeDriftEvaluation(): Promise<void> {
     this.logger.log('Running anomaly model drift evaluation');
     await this.evaluateDrift(CURRENT_MODEL_VERSION);
   }
