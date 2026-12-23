@@ -30,6 +30,7 @@ type ThrottleRole = UserRole | 'public' | 'ussd';
 
 export const ROLE_THROTTLE_LIMITS: Record<ThrottleRole, RoleThrottleLimit> = {
   [UserRole.ADMIN]: { limit: Number.MAX_SAFE_INTEGER, label: 'Admin' },
+  [UserRole.REGIONAL_ADMIN]: { limit: 1000, label: 'Regional Admin' },
   [UserRole.VENDOR]: { limit: 500, label: 'Vendor / Blood Bank' },
   [UserRole.HOSPITAL]: { limit: 200, label: 'Hospital' },
   [UserRole.DONOR]: { limit: 60, label: 'Donor' },

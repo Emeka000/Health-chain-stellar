@@ -32,6 +32,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Reject truncated or placeholder source files
+        run: |
+          status=0
+          # Pasted truncation markers such as "/* … truncated 6794 chars … */"
+          if grep -rnE --include='*.ts' --include='*.js' --include='*.json' \
+            'truncated [0-9]+ chars' backend/src backend/test packages \
+            --exclude-dir=node_modules --exclude-dir=dist; then
+            echo "::error::Source files contain truncation markers (see above)."
+            status=1
+          fi
+          # Files whose whole content is a placeholder token (e.g. "PLACEHOLDER")
+          placeholders=$(find backend/src backend/test packages \
+            \( -name node_modules -o -name dist \) -prune -o \
+            -type f -size +0 \( -name '*.ts' -o -name '*.js' \) -print0 \
+            | xargs -0 grep -LvE '^[[:space:]]*(PLACEHOLDER|TODO|TBD)?[[:space:]]*$' || true)
+          if [ -n "$placeholders" ]; then
+            echo "$placeholders"
+            echo "::error::Source files consist only of placeholder tokens (see above)."
+            status=1
+          fi
+          exit $status
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
