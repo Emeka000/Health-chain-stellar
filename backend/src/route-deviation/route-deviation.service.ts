@@ -1,4 +1,10 @@
-import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 
@@ -22,6 +28,12 @@ import {
   RouteDeviationIncidentEntity,
 } from './entities/route-deviation-incident.entity';
 import { PaginatedResponse } from '../common/interfaces/paginated-response.interface';
+import {
+  SeverityClassificationResult,
+  SeverityClassifierService,
+} from './severity-classifier.service';
+import { SeverityFeatureExtractorService } from './severity-feature-extractor.service';
+import { TriageAutomationService } from './triage-automation.service';
 
 /** Decode a Google-encoded polyline into lat/lng pairs. */
 function decodePolyline(encoded: string): Array<{ lat: number; lng: number }> {
@@ -299,10 +311,11 @@ export class RouteDeviationService {
       plannedRouteId: route.id,
       status: DeviationStatus.OPEN,
       severity,
-      distanceM: smoothedDistanceM,
-      durationS,
-      latitude: dto.latitude,
-      longitude: dto.longitude,
+      deviationDistanceM: smoothedDistanceM,
+      // Column is INT; round so Postgres does not reject fractional seconds.
+      deviationDurationS: Math.round(durationS),
+      lastKnownLatitude: dto.latitude,
+      lastKnownLongitude: dto.longitude,
       recommendedAction: recommendedAction(severity),
     });
 
@@ -310,7 +323,18 @@ export class RouteDeviationService {
 
     this.eventEmitter.emit(
       'route.deviation.detected',
-      new RouteDeviationDetectedEvent(saved),
+      new RouteDeviationDetectedEvent(
+        saved.id,
+        saved.orderId,
+        saved.riderId,
+        saved.severity,
+        saved.deviationDistanceM,
+        saved.lastKnownLatitude,
+        saved.lastKnownLongitude,
+        saved.recommendedAction,
+        null,
+        { jitterM, sampleCount: telemetry.length },
+      ),
     );
 
     this.logger.warn(
@@ -373,7 +397,7 @@ export class RouteDeviationService {
 
   async resolveIncident(
     incidentId: string,
-    resolvedBy: string,
+    resolvedBy?: string,
   ): Promise<RouteDeviationIncidentEntity> {
     const incident = await this.incidentRepo.findOne({
       where: { id: incidentId },
@@ -383,8 +407,12 @@ export class RouteDeviationService {
     }
 
     incident.status = DeviationStatus.RESOLVED;
-    incident.resolvedBy = resolvedBy;
     incident.resolvedAt = new Date();
+    // TODO(tech-debt): there is no resolved_by column yet; the actor is kept
+    // in metadata until a migration adds one.
+    if (resolvedBy) {
+      incident.metadata = { ...incident.metadata, resolvedBy };
+    }
     const saved = await this.incidentRepo.save(incident);
 
     await this.deleteOffCorridorState(incident.riderId);
@@ -404,6 +432,120 @@ export class RouteDeviationService {
       skip: (page - 1) * pageSize,
       take: pageSize,
     });
-    return { items, total, page, pageSize };
+    return {
+      data: items,
+      meta: {
+        total,
+        page,
+        pageSize,
+        totalPages: Math.ceil(total / pageSize),
+      },
+    };
+  }
+
+  // ── Queries & operator actions ───────────────────────────────────────
+
+  async findIncidentById(
+    incidentId: string,
+  ): Promise<RouteDeviationIncidentEntity> {
+    const incident = await this.incidentRepo.findOne({
+      where: { id: incidentId },
+    });
+    if (!incident) {
+      throw new NotFoundException(`Incident ${incidentId} not found`);
+    }
+    return incident;
+  }
+
+  async findOpenIncidents(): Promise<RouteDeviationIncidentEntity[]> {
+    return this.incidentRepo.find({
+      where: { status: DeviationStatus.OPEN },
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  async findIncidentsByOrder(
+    orderId: string,
+  ): Promise<RouteDeviationIncidentEntity[]> {
+    return this.incidentRepo.find({
+      where: { orderId },
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  /** Marks an incident as having been fed into reputation scoring. */
+  async markScoringApplied(incidentId: string): Promise<void> {
+    await this.incidentRepo.update(incidentId, { scoringApplied: true });
+  }
+
+  /**
+   * Re-runs the rule-based severity classifier against current context and
+   * persists the result. Refuses to overwrite an operator override.
+   */
+  async reclassifyDeviation(
+    incidentId: string,
+    context: {
+      orderPriority?: 'CRITICAL' | 'URGENT' | 'STANDARD';
+      hasColdChainRequirement?: boolean;
+      currentTemperature?: number;
+      temperatureThreshold?: number;
+      trafficCondition?: 'CLEAR' | 'MODERATE' | 'HEAVY' | 'UNKNOWN';
+      trafficDelayMinutes?: number;
+      riderReliabilityScore?: number;
+    },
+  ): Promise<SeverityClassificationResult> {
+    const incident = await this.findIncidentById(incidentId);
+    if (incident.metadata?.severityOverride) {
+      throw new ConflictException(
+        'Severity was set by an operator override and cannot be reclassified',
+      );
+    }
+
+    const features = await this.featureExtractor.extractFeatures(
+      incident,
+      context,
+    );
+    const classification = this.classifier.classify(features);
+
+    await this.incidentRepo.update(incidentId, {
+      severity: classification.severity,
+      recommendedAction: recommendedAction(classification.severity),
+    });
+
+    return classification;
+  }
+
+  /** Compares the stored severity with an operator-supplied ground truth. */
+  async validateClassification(
+    incidentId: string,
+    actualSeverity: DeviationSeverity,
+  ) {
+    const incident = await this.findIncidentById(incidentId);
+    const features = await this.featureExtractor.extractFeatures(incident);
+    return this.classifier.validateClassification(
+      incident.severity,
+      actualSeverity,
+      features,
+    );
+  }
+
+  async overrideSeverity(
+    incidentId: string,
+    newSeverity: DeviationSeverity,
+    operatorId: string,
+    rationale: string,
+  ): Promise<void> {
+    // Resolve first so an unknown id surfaces as 404, not a generic error.
+    await this.findIncidentById(incidentId);
+    await this.triageAutomation.overrideSeverity(
+      incidentId,
+      newSeverity,
+      operatorId,
+      rationale,
+    );
+  }
+
+  async getTriageStatistics(params: { startDate?: Date; endDate?: Date }) {
+    return this.triageAutomation.getTriageStatistics(params);
   }
 }

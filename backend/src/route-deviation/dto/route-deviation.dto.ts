@@ -1,5 +1,15 @@
 import { Type } from 'class-transformer';
-import { IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import {
+  IsEnum,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Max,
+  MinLength,
+  Min,
+} from 'class-validator';
+
+import { DeviationSeverity } from '../entities/route-deviation-incident.entity';
 
 export class CreatePlannedRouteDto {
   @IsString()
@@ -66,4 +76,19 @@ export class AcknowledgeDeviationDto {
   @IsOptional()
   @IsString()
   userId?: string;
+}
+
+export class OverrideSeverityDto {
+  @IsEnum(DeviationSeverity)
+  newSeverity: DeviationSeverity;
+
+  /** Mandatory operator rationale. Minimum length mirrors TriageAutomationService. */
+  @IsString()
+  @MinLength(10)
+  rationale: string;
+}
+
+export class ValidateClassificationDto {
+  @IsEnum(DeviationSeverity)
+  actualSeverity: DeviationSeverity;
 }
