@@ -2334,3 +2334,28 @@ fn test_release_rejects_payee_other_than_fulfilling_org() {
     assert_eq!(client.get_payment(&eid).status, PaymentStatus::Refunded);
     assert_eq!(token.balance(&hospital), 1_000);
 }
+
+/// #1945: a dispute opened by the settlement coordinator is attributed to it.
+#[test]
+fn test_coordinator_opened_dispute_records_coordinator_opener() {
+    let (env, cid, requests_client, hospital) = setup();
+    let client = PaymentContractClient::new(&env, &cid);
+    let admin = Address::generate(&env);
+    client.initialize(&admin, &None);
+    let coordinator = Address::generate(&env);
+    client.set_coordinator(&admin, &coordinator);
+
+    let (pid, _, _, _) = make_payment(&env, &client, &requests_client, &hospital, 300);
+    client.record_dispute(
+        &pid,
+        &DisputeReason::FailedDelivery,
+        &soroban_sdk::String::from_str(&env, "cold-chain"),
+        &coordinator,
+    );
+
+    assert_eq!(client.get_payment(&pid).status, PaymentStatus::Disputed);
+    assert_eq!(
+        client.get_dispute_opener(&pid),
+        Some(DisputeOpener::Coordinator)
+    );
+}

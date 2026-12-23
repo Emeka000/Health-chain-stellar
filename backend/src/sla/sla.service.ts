@@ -30,6 +30,22 @@ const SLA_BUDGETS: Record<string, Record<SlaStage, number>> = {
   },
 };
 
+/**
+ * Normalise an urgency value coming from an order (fee-policy tiers are
+ * lower-case `standard | urgent | emergency`) to an SLA budget tier.
+ */
+export function normalizeUrgencyTier(raw?: string | null): string {
+  switch ((raw ?? '').toString().trim().toUpperCase()) {
+    case 'CRITICAL':
+    case 'EMERGENCY':
+      return 'CRITICAL';
+    case 'URGENT':
+      return 'URGENT';
+    default:
+      return 'STANDARD';
+  }
+}
+
 export interface SlaMetrics {
   orderId: string;
   stages: Array<{
@@ -58,13 +74,26 @@ export class SlaService {
     private readonly slaRepo: Repository<SlaRecordEntity>,
   ) {}
 
-  /** Called when an order is created — opens the TRIAGE clock */
+  /**
+   * Open the clock for a stage (TRIAGE is opened when an order is created).
+   * Idempotent: if the stage was already started for the order, the existing
+   * record is returned unchanged.
+   */
   async startStage(
     orderId: string,
     stage: SlaStage,
-    context: { hospitalId: string; bloodBankId?: string; riderId?: string; urgencyTier?: string },
+    context: {
+      hospitalId: string;
+      bloodBankId?: string;
+      riderId?: string;
+      urgencyTier?: string;
+      startedAt?: Date;
+    },
   ): Promise<SlaRecordEntity> {
-    const tier = context.urgencyTier ?? 'STANDARD';
+    const existing = await this.findStageRecord(orderId, stage);
+    if (existing) return existing;
+
+    const tier = normalizeUrgencyTier(context.urgencyTier);
     const budgets = SLA_BUDGETS[tier] ?? SLA_BUDGETS['STANDARD'];
 
     const record = this.slaRepo.create({
@@ -74,7 +103,7 @@ export class SlaService {
       bloodBankId: context.bloodBankId ?? null,
       riderId: context.riderId ?? null,
       urgencyTier: tier,
-      startedAt: new Date(),
+      startedAt: context.startedAt ?? new Date(),
       budgetSeconds: budgets[stage],
       pauseIntervals: [],
       pausedSeconds: 0,
@@ -201,6 +230,17 @@ export class SlaService {
         avgElapsedSeconds: Math.round(parseFloat(r.avgElapsedSeconds ?? '0')),
       };
     });
+  }
+
+  /** Look up the record for a stage without throwing; null when it was never started */
+  async findStageRecord(orderId: string, stage: SlaStage): Promise<SlaRecordEntity | null> {
+    return this.slaRepo.findOne({ where: { orderId, stage } });
+  }
+
+  /** Urgency tier recorded for an order's SLA clocks, or null if none was started yet */
+  async getOrderUrgencyTier(orderId: string): Promise<string | null> {
+    const records = await this.slaRepo.find({ where: { orderId }, order: { createdAt: 'ASC' } });
+    return records[0]?.urgencyTier ?? null;
   }
 
   private async findRecord(orderId: string, stage: SlaStage): Promise<SlaRecordEntity> {
