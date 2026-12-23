@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 
 import { AuditLogService } from '../common/audit/audit-log.service';
 import { ConsentRecordEntity } from './entities/consent-record.entity';
@@ -20,7 +20,7 @@ export class ConsentService {
     private readonly termRepo: Repository<ConsentTermEntity>,
     @InjectRepository(ConsentRecordEntity)
     private readonly recordRepo: Repository<ConsentRecordEntity>,
-    private readonly auditLogService: AuditLogService,
+    private readonly dataSource: DataSource,
   ) {}
 
   // ── Term management ───────────────────────────────────────────────────────
@@ -40,17 +40,34 @@ export class ConsentService {
       );
     }
 
-    // Deactivate all previous terms
-    await this.termRepo.update({ isActive: true }, { isActive: false });
+    let saved: ConsentTermEntity;
+    try {
+      // Deactivate previous terms and activate the new one atomically. The
+      // partial unique index on is_active guarantees at most one active row
+      // even if two publishes race.
+      saved = await this.dataSource.transaction(async (manager) => {
+        const txTermRepo = manager.getRepository(ConsentTermEntity);
 
-    const term = this.termRepo.create({
-      versionLabel: params.versionLabel,
-      versionHash: params.versionHash,
-      changeSummary: params.changeSummary ?? null,
-      isActive: true,
-    });
+        await txTermRepo.update({ isActive: true }, { isActive: false });
 
-    const saved = await this.termRepo.save(term);
+        const term = txTermRepo.create({
+          versionLabel: params.versionLabel,
+          versionHash: params.versionHash,
+          changeSummary: params.changeSummary ?? null,
+          isActive: true,
+        });
+
+        return txTermRepo.save(term);
+      });
+    } catch (error) {
+      if (this.isUniqueViolation(error)) {
+        throw new ConflictException(
+          'Another consent term was published concurrently. Retry the request.',
+        );
+      }
+      throw error;
+    }
+
     this.logger.log(
       `New consent term published: ${saved.versionLabel} (${saved.versionHash})`,
     );
@@ -72,32 +89,61 @@ export class ConsentService {
     participantId: string;
     consentSource?: string;
   }): Promise<ConsentRecordEntity> {
-    const activeTerm = await this.getActiveTerm();
-    if (!activeTerm) {
-      throw new NotFoundException(
-        'No active consent terms found. An administrator must publish consent terms before participants can enroll.',
-      );
+    let saved: ConsentRecordEntity;
+    let activeTerm: ConsentTermEntity;
+    try {
+      ({ record: saved, term: activeTerm } = await this.dataSource.transaction(
+        async (manager) => {
+          const txTermRepo = manager.getRepository(ConsentTermEntity);
+          const txRecordRepo = manager.getRepository(ConsentRecordEntity);
+
+          // Read the term inside the transaction so the record is bound to the
+          // term that was active when it was written.
+          const term = await txTermRepo.findOne({ where: { isActive: true } });
+          if (!term) {
+            throw new NotFoundException(
+              'No active consent terms found. An administrator must publish consent terms before participants can enroll.',
+            );
+          }
+
+          // Revoke previous active consent records for this participant
+          await txRecordRepo.update(
+            { participantId: params.participantId, isActive: true },
+            { isActive: false, revokedAt: new Date() },
+          );
+
+          const record = txRecordRepo.create({
+            participantId: params.participantId,
+            consentTermId: term.id,
+            versionHashAtConsent: term.versionHash,
+            isActive: true,
+            consentSource: params.consentSource ?? null,
+          });
+
+          return {
+            term,
+            record: await txRecordRepo.save(record),
+          };
+        },
+      ));
+    } catch (error) {
+      if (this.isUniqueViolation(error)) {
+        throw new ConflictException(
+          `Consent for participant '${params.participantId}' was recorded concurrently. Retry the request.`,
+        );
+      }
+      throw error;
     }
 
-    // Revoke previous active consent records for this participant
-    await this.recordRepo.update(
-      { participantId: params.participantId, isActive: true },
-      { isActive: false, revokedAt: new Date() },
-    );
-
-    const record = this.recordRepo.create({
-      participantId: params.participantId,
-      consentTermId: activeTerm.id,
-      versionHashAtConsent: activeTerm.versionHash,
-      isActive: true,
-      consentSource: params.consentSource ?? null,
-    });
-
-    const saved = await this.recordRepo.save(record);
     this.logger.log(
       `Consent recorded for participant ${params.participantId} under term ${activeTerm.versionLabel}`,
     );
     return saved;
+  }
+
+  /** Postgres unique_violation (23505), raised by the partial unique indexes. */
+  private isUniqueViolation(error: unknown): boolean {
+    return (error as Record<string, unknown> | null)?.code === '23505';
   }
 
   /**
